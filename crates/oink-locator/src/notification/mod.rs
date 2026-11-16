@@ -16,6 +16,24 @@ mod windows;
 use macos as platform;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod platform {
+    pub(super) struct Backend;
+    impl Backend {
+        pub(super) fn new() -> Option<Self> {
+            None
+        }
+    }
+    impl super::Surface for Backend {
+        fn present(&mut self, _frames: Vec<super::Frame>) {}
+        fn clicks(&mut self) -> Vec<super::Click> {
+            Vec::new()
+        }
+        fn reduced_motion(&self) -> bool {
+            false
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub fn scale_for(_display: &DisplayInfo) -> f64 {
@@ -24,6 +42,10 @@ pub fn scale_for(_display: &DisplayInfo) -> f64 {
 #[cfg(windows)]
 pub fn scale_for(display: &DisplayInfo) -> f64 {
     platform::scale_for(display)
+}
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn scale_for(_display: &DisplayInfo) -> f64 {
+    1.0
 }
 
 pub const LIFETIME: Duration = Duration::from_secs(6);

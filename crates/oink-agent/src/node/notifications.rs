@@ -885,6 +885,10 @@ fn system_language() -> String {
     }
     String::from_utf16_lossy(buffer.split(|ch| *ch == 0).next().unwrap_or(&[]))
 }
+#[cfg(not(any(target_os = "macos", windows)))]
+fn system_language() -> String {
+    crate::paste_file::posix_locale_language()
+}
 
 #[cfg(all(test, debug_assertions))]
 mod tests {

@@ -43,12 +43,22 @@ pub fn language(value: UiLanguage) -> &'static str {
     }
     #[cfg(windows)]
     let system = preferred_language();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let system = posix_locale_language();
     match value.resolve(&system) {
         UiLanguage::SimplifiedChinese => "zh-Hans",
         UiLanguage::Japanese => "ja",
         UiLanguage::Korean => "ko",
         _ => "en",
     }
+}
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(crate) fn posix_locale_language() -> String {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        .map(|v| v.split(['.', '@']).next().unwrap_or("").to_string())
+        .unwrap_or_default()
 }
 pub fn title(language: &str) -> &'static str {
     match language {

@@ -18,6 +18,22 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod platform {
+    use std::sync::Arc;
+    pub(super) fn annotation_unit(_screen: oink_foundation::Rect) -> f64 {
+        1.0
+    }
+    pub(super) struct Backend;
+    impl Backend {
+        pub(super) fn new(_health: Arc<crate::diagnostics::Health>) -> Option<Self> {
+            None
+        }
+        pub(super) fn present(&mut self, _frames: Vec<super::Frame>) {}
+        pub(super) fn hide(&mut self) {}
+        pub(super) fn pump(&mut self) {}
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn diagnose(health: &crate::diagnostics::Health, mtm: objc2::MainThreadMarker) {
