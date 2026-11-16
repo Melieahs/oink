@@ -12,7 +12,7 @@ use ashpd::desktop::input_capture::{
     Deactivated, DisableOptions, Disabled, EnableOptions, GetZonesOptions, InputCapture,
     ReleaseOptions, SetPointerBarriersOptions, StartOptions, ZonesChanged,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use oink_foundation::Point;
 use oink_foundation::input::{
     CaptureMode, CapturedEvent, Disposition, InputEvent, KeyCode, MouseButton, ScrollPhase,
@@ -334,13 +334,19 @@ struct TargetDriver {
     capturing: bool,
     stopped: bool,
     seen_initial_attach: bool,
+    wake_pending: Arc<AtomicBool>,
 }
 
 impl TargetDriver {
     fn new(mut target: CaptureTarget, notify: Arc<Notify>) -> Self {
+        let wake_pending = Arc::new(AtomicBool::new(true));
         let initial_req = match &mut target {
             CaptureTarget::Loop(owner) => {
-                owner.set_wake(Arc::new(move || notify.notify_one()));
+                let pending = Arc::clone(&wake_pending);
+                owner.set_wake(Arc::new(move || {
+                    pending.store(true, Ordering::Release);
+                    notify.notify_one();
+                }));
                 false
             }
             CaptureTarget::Handler(_) => true,
@@ -350,6 +356,7 @@ impl TargetDriver {
             capturing: initial_req,
             stopped: false,
             seen_initial_attach: false,
+            wake_pending,
         }
     }
 
@@ -388,6 +395,9 @@ impl TargetDriver {
     }
 
     fn emit(&mut self, event: &CapturedEvent) -> Disposition {
+        let _scope = crate::source_time::CaptureScope::new(
+            crate::source_time::CaptureTime::from_micros(event.time_us),
+        );
         match &mut self.target {
             CaptureTarget::Loop(owner) => owner.event(event),
             CaptureTarget::Handler(h) => h(event),
@@ -422,8 +432,8 @@ async fn run_capture_loop(
     let mut local_mode_remote = false;
     let epoch_origin = Instant::now();
 
-    let (due_init, _, _) = driver.poll(false);
-    let _ = due_init;
+    let (mut due, _, _) = driver.poll(false);
+    driver.wake_pending.store(false, Ordering::Release);
     shared.set_capture_active(true);
     let _ = ready_tx.send(Ok(()));
 
@@ -446,34 +456,39 @@ async fn run_capture_loop(
     let (sig_tx, mut sig_rx) = tokio_mpsc::unbounded_channel::<PortalSignal>();
 
     while !stop_flag.load(Ordering::Acquire) && !driver.stopped {
-        let (due, attached, detached) = driver.poll(portal.is_some());
-        if driver.stopped {
-            break;
-        }
-        if let Some(p) = portal.as_ref() {
-            if attached || (driver.capturing && !portal_enabled) {
-                if let Err(e) = p.proxy.enable(&p.session, EnableOptions::default()).await {
-                    tracing::warn!(%e, "InputCapture::enable failed");
-                } else {
-                    portal_enabled = true;
+        let should_poll = driver.wake_pending.swap(false, Ordering::AcqRel)
+            || due.is_some_and(|d| Instant::now() >= d);
+        if should_poll {
+            let (next_due, attached, detached) = driver.poll(portal.is_some());
+            due = next_due;
+            if driver.stopped {
+                break;
+            }
+            if let Some(p) = portal.as_ref() {
+                if attached || (driver.capturing && !portal_enabled) {
+                    if let Err(e) = p.proxy.enable(&p.session, EnableOptions::default()).await {
+                        tracing::warn!(%e, "InputCapture::enable failed");
+                    } else {
+                        portal_enabled = true;
+                    }
+                } else if detached && portal_enabled {
+                    if let Some(act_id) = active_activation.take() {
+                        let pos = clamp_in_zones(&p.zones, shared.cursor());
+                        let _ = p
+                            .proxy
+                            .release(
+                                &p.session,
+                                ReleaseOptions::default()
+                                    .set_activation_id(act_id)
+                                    .set_cursor_position((pos.x, pos.y)),
+                            )
+                            .await;
+                    }
+                    let _ = p.proxy.disable(&p.session, DisableOptions::default()).await;
+                    portal_enabled = false;
+                    local_mode_remote = false;
+                    release_held_local(&mut driver, &mut held_keys, &mut held_buttons, epoch_origin);
                 }
-            } else if detached && portal_enabled {
-                if let Some(act_id) = active_activation.take() {
-                    let pos = clamp_in_zones(&p.zones, shared.cursor());
-                    let _ = p
-                        .proxy
-                        .release(
-                            &p.session,
-                            ReleaseOptions::default()
-                                .set_activation_id(act_id)
-                                .set_cursor_position((pos.x, pos.y)),
-                        )
-                        .await;
-                }
-                let _ = p.proxy.disable(&p.session, DisableOptions::default()).await;
-                portal_enabled = false;
-                local_mode_remote = false;
-                release_held_local(&mut driver, &mut held_keys, &mut held_buttons, epoch_origin);
             }
         }
 
@@ -496,13 +511,17 @@ async fn run_capture_loop(
 
         tokio::select! {
             _ = notify.notified() => {}
-            _ = sleep_fut => {}
+            _ = sleep_fut => {
+                driver.wake_pending.store(true, Ordering::Release);
+            }
             Some(msg) = portal_rx.recv() => {
+                driver.wake_pending.store(true, Ordering::Release);
                 match msg {
                     PortalMsg::Ready(p) => {
                         spawn_signal_forwarder(sig_tx.clone());
                         portal = Some(*p);
-                        driver.poll(true);
+                        let (next_due, _, _) = driver.poll(true);
+                        due = next_due;
                         if let Some(p) = portal.as_ref()
                             && driver.capturing
                         {
@@ -519,6 +538,7 @@ async fn run_capture_loop(
                 }
             }
             Some(cmd) = cmd_rx.recv() => {
+                driver.wake_pending.store(true, Ordering::Release);
                 match cmd {
                     CaptureCommand::Stop => break,
                     CaptureCommand::SetMode(mode) => {
@@ -560,6 +580,7 @@ async fn run_capture_loop(
                 }
             }
             Some(sig) = sig_rx.recv() => {
+                driver.wake_pending.store(true, Ordering::Release);
                 match sig {
                     PortalSignal::Activated(sig) => {
                         let Some(p) = portal.as_ref() else { continue };
@@ -656,18 +677,58 @@ async fn run_capture_loop(
                         portal = None;
                         portal_enabled = false;
                         active_activation = None;
+                        local_mode_remote = false;
+                        driver.wake_pending.store(true, Ordering::Release);
                         driver.set_portal_available(false);
                     }
                     continue;
                 };
-                handle_ei_event(
-                    &ev,
-                    portal.as_ref().map(|p| &p.connection),
-                    &mut driver,
-                    &mut held_keys,
-                    &mut held_buttons,
-                    active_activation.is_some(),
-                );
+                let active = active_activation.is_some();
+                let mut pending_motion: Option<(f64, f64, u64)> = None;
+                let mut stream_closed = false;
+                if let Some(p) = portal.as_mut() {
+                    let conn = &p.connection;
+                    let ei_events = &mut p.ei_events;
+                    handle_batched_ei_event(
+                        &ev,
+                        &mut pending_motion,
+                        Some(conn),
+                        &mut driver,
+                        &mut held_keys,
+                        &mut held_buttons,
+                        active,
+                    );
+                    for _ in 0..256 {
+                        match ei_events.next().now_or_never() {
+                            Some(Some(Ok(next_ev))) => {
+                                handle_batched_ei_event(
+                                    &next_ev,
+                                    &mut pending_motion,
+                                    Some(conn),
+                                    &mut driver,
+                                    &mut held_keys,
+                                    &mut held_buttons,
+                                    active,
+                                );
+                            }
+                            Some(Some(Err(_)) | None) => {
+                                stream_closed = true;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                flush_pending_motion(&mut pending_motion, &mut driver);
+                if stream_closed {
+                    tracing::warn!("InputCapture EIS stream closed");
+                    portal = None;
+                    portal_enabled = false;
+                    active_activation = None;
+                    local_mode_remote = false;
+                    driver.wake_pending.store(true, Ordering::Release);
+                    driver.set_portal_available(false);
+                }
             }
         }
     }
@@ -739,6 +800,50 @@ fn release_held_local(
             cursor: None,
         };
         let _ = driver.emit(&ev);
+    }
+}
+
+fn flush_pending_motion(pending_motion: &mut Option<(f64, f64, u64)>, driver: &mut TargetDriver) {
+    if let Some((dx, dy, time_us)) = pending_motion.take() {
+        let ce = CapturedEvent {
+            physical: true,
+            event: InputEvent::PointerDelta { dx, dy },
+            source: SourceKind::Mouse,
+            time_us,
+            cursor: None,
+        };
+        let _ = driver.emit(&ce);
+    }
+}
+
+fn handle_batched_ei_event(
+    ev: &EiEvent,
+    pending_motion: &mut Option<(f64, f64, u64)>,
+    connection: Option<&reis::event::Connection>,
+    driver: &mut TargetDriver,
+    held_keys: &mut HashSet<KeyCode>,
+    held_buttons: &mut HashSet<MouseButton>,
+    active: bool,
+) {
+    match ev {
+        EiEvent::PointerMotion(evt) if active => {
+            let (dx, dy) = (f64::from(evt.dx), f64::from(evt.dy));
+            match pending_motion {
+                Some((acc_dx, acc_dy, acc_time)) => {
+                    *acc_dx += dx;
+                    *acc_dy += dy;
+                    *acc_time = evt.time;
+                }
+                None => {
+                    *pending_motion = Some((dx, dy, evt.time));
+                }
+            }
+        }
+        EiEvent::Frame(_) => {}
+        _ => {
+            flush_pending_motion(pending_motion, driver);
+            handle_ei_event(ev, connection, driver, held_keys, held_buttons, active);
+        }
     }
 }
 

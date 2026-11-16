@@ -436,7 +436,9 @@ impl EiSenderState {
             }
             InjectEvent::Gesture(_) | InjectEvent::TouchpadContacts(_) => {}
         }
+    }
 
+    fn flush(&self, conn: &reis::event::Connection) {
         let _ = conn.flush();
     }
 
@@ -552,19 +554,50 @@ async fn run_inject_worker(
                 }
             }
             Some(cmd) = rx.recv() => {
-                match cmd {
-                    InjectMsg::Stop => break,
-                    InjectMsg::Event(ev) => {
-                        if let Some(s) = sender.as_ref() {
-                            if state.devices.values().any(|d| d.emulating) {
-                                state.send_event(&ev, &s.connection);
-                            } else if pending_events.len() < 128 {
+                let mut should_stop = false;
+                let mut pending_abs: Option<InjectEvent> = None;
+                let mut sent_any = false;
+                let mut next = Some(cmd);
+                let emulating = sender.is_some() && state.devices.values().any(|d| d.emulating);
+                let can_queue = sender.is_some() || avail.load(Ordering::Acquire) == AVAIL_UNKNOWN;
+
+                for _ in 0..256 {
+                    let Some(cur) = next.take() else { break };
+                    match cur {
+                        InjectMsg::Stop => {
+                            should_stop = true;
+                            break;
+                        }
+                        InjectMsg::Event(ev) => {
+                            if emulating && let Some(s) = sender.as_ref() {
+                                if matches!(ev, InjectEvent::MoveTo { .. } | InjectEvent::MoveToWithDelta { .. }) {
+                                    pending_abs = Some(ev);
+                                } else {
+                                    if let Some(mv) = pending_abs.take() {
+                                        state.send_event(&mv, &s.connection);
+                                    }
+                                    state.send_event(&ev, &s.connection);
+                                    sent_any = true;
+                                }
+                            } else if can_queue && pending_events.len() < 128 {
                                 pending_events.push(ev);
                             }
-                        } else if avail.load(Ordering::Acquire) == AVAIL_UNKNOWN && pending_events.len() < 128 {
-                            pending_events.push(ev);
                         }
                     }
+                    next = rx.try_recv().ok();
+                }
+
+                if let Some(mv) = pending_abs.take()
+                    && let Some(s) = sender.as_ref()
+                {
+                    state.send_event(&mv, &s.connection);
+                    sent_any = true;
+                }
+                if sent_any && let Some(s) = sender.as_ref() {
+                    state.flush(&s.connection);
+                }
+                if should_stop {
+                    break;
                 }
             }
             maybe_ei = next_ei => {
@@ -582,6 +615,7 @@ async fn run_inject_worker(
                         for queued in pending_events.drain(..) {
                             state.send_event(&queued, &s.connection);
                         }
+                        state.flush(&s.connection);
                     }
                 }
             }
