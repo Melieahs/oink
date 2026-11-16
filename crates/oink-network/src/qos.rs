@@ -59,7 +59,47 @@ pub(crate) fn set_service_type(sock: &std::net::UdpSocket, service: ServiceType)
             );
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (prio, tos): (libc::c_int, libc::c_int) = match service {
+            ServiceType::Voice => (6, 0xb8),
+        };
+        let fd = sock.as_raw_fd();
+        // SAFETY: sock owns a valid file descriptor and prio is an initialized c_int.
+        let _ = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PRIORITY,
+                (&prio as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
+            // SAFETY: sock owns a valid IPv6/dual-stack descriptor and tos is an initialized c_int.
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_TCLASS,
+                    (&tos as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
+        // SAFETY: sock owns a valid descriptor and tos is an initialized c_int.
+        let _ = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                (&tos as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (sock, service); // Windows needs qWAVE or group policy.
 }
 

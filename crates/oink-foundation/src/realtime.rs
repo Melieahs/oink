@@ -299,14 +299,34 @@ mod platform {
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
-    pub(super) fn apply(_: ThreadRole, _: Tier) -> std::io::Result<Applied> {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TIER: Cell<Option<Tier>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn apply(_: ThreadRole, tier: Tier) -> std::io::Result<Applied> {
+        let nice: libc::c_int = match tier {
+            Tier::Realtime => -10,
+            Tier::Elevated => -5,
+        };
+        // SAFETY: PRIO_PROCESS with who=0 targets the calling thread/process; EACCES/EPERM are ignored when unprivileged.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
+                return Err(err);
+            }
+        }
+        TIER.set(Some(tier));
         read_back()
     }
+
     pub(super) fn read_back() -> std::io::Result<Applied> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "realtime scheduling unavailable",
-        ))
+        let tier = TIER.get().unwrap_or(Tier::Elevated);
+        // SAFETY: getpriority(PRIO_PROCESS, 0) reads the calling thread/process nice value cleanly.
+        let native = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        Ok(Applied { tier, native })
     }
 }
 
@@ -321,7 +341,7 @@ mod tests {
         }
     }
     #[test]
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn elevated_thread_policy_can_be_read_back() {
         std::thread::spawn(|| {
             let applied = apply(ThreadRole::Network, Tier::Elevated).unwrap();

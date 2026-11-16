@@ -96,6 +96,10 @@ fn spawn_capture(
     let join = std::thread::Builder::new()
         .name("oink-input-capture".into())
         .spawn(move || {
+            let _ = oink_foundation::realtime::apply(
+                oink_foundation::realtime::ThreadRole::Input,
+                oink_foundation::realtime::Tier::Realtime,
+            );
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -395,9 +399,7 @@ impl TargetDriver {
     }
 
     fn emit(&mut self, event: &CapturedEvent) -> Disposition {
-        let _scope = crate::source_time::CaptureScope::new(
-            crate::source_time::CaptureTime::from_micros(event.time_us),
-        );
+        let _scope = crate::source_time::CaptureScope::entry();
         match &mut self.target {
             CaptureTarget::Loop(owner) => owner.event(event),
             CaptureTarget::Handler(h) => h(event),
@@ -459,6 +461,7 @@ async fn run_capture_loop(
         let should_poll = driver.wake_pending.swap(false, Ordering::AcqRel)
             || due.is_some_and(|d| Instant::now() >= d);
         if should_poll {
+            let _ = notify.notified().now_or_never();
             let (next_due, attached, detached) = driver.poll(portal.is_some());
             due = next_due;
             if driver.stopped {
@@ -697,6 +700,7 @@ async fn run_capture_loop(
                         &mut held_keys,
                         &mut held_buttons,
                         active,
+                        epoch_origin,
                     );
                     for _ in 0..256 {
                         match ei_events.next().now_or_never() {
@@ -709,6 +713,7 @@ async fn run_capture_loop(
                                     &mut held_keys,
                                     &mut held_buttons,
                                     active,
+                                    epoch_origin,
                                 );
                             }
                             Some(Some(Err(_)) | None) => {
@@ -824,25 +829,27 @@ fn handle_batched_ei_event(
     held_keys: &mut HashSet<KeyCode>,
     held_buttons: &mut HashSet<MouseButton>,
     active: bool,
+    epoch_origin: Instant,
 ) {
     match ev {
         EiEvent::PointerMotion(evt) if active => {
             let (dx, dy) = (f64::from(evt.dx), f64::from(evt.dy));
+            let now_us = epoch_origin.elapsed().as_micros() as u64;
             match pending_motion {
                 Some((acc_dx, acc_dy, acc_time)) => {
                     *acc_dx += dx;
                     *acc_dy += dy;
-                    *acc_time = evt.time;
+                    *acc_time = now_us;
                 }
                 None => {
-                    *pending_motion = Some((dx, dy, evt.time));
+                    *pending_motion = Some((dx, dy, now_us));
                 }
             }
         }
         EiEvent::Frame(_) => {}
         _ => {
             flush_pending_motion(pending_motion, driver);
-            handle_ei_event(ev, connection, driver, held_keys, held_buttons, active);
+            handle_ei_event(ev, connection, driver, held_keys, held_buttons, active, epoch_origin);
         }
     }
 }
@@ -854,7 +861,9 @@ fn handle_ei_event(
     held_keys: &mut HashSet<KeyCode>,
     held_buttons: &mut HashSet<MouseButton>,
     active: bool,
+    epoch_origin: Instant,
 ) {
+    let now_us = epoch_origin.elapsed().as_micros() as u64;
     match ev {
         EiEvent::SeatAdded(evt) => {
             evt.seat.bind_capabilities(
@@ -875,7 +884,7 @@ fn handle_ei_event(
                     dy: f64::from(evt.dy),
                 },
                 source: SourceKind::Mouse,
-                time_us: evt.time,
+                time_us: now_us,
                 cursor: None,
             };
             let _ = driver.emit(&ce);
@@ -894,7 +903,7 @@ fn handle_ei_event(
                 physical: true,
                 event: InputEvent::Button { button, pressed },
                 source: SourceKind::Mouse,
-                time_us: evt.time,
+                time_us: now_us,
                 cursor: None,
             };
             let _ = driver.emit(&ce);
@@ -915,7 +924,7 @@ fn handle_ei_event(
                     wheel_steps: Some(Point::new(nx, ny)),
                 },
                 source: SourceKind::Mouse,
-                time_us: evt.time,
+                time_us: now_us,
                 cursor: None,
             };
             let _ = driver.emit(&ce);
@@ -936,7 +945,7 @@ fn handle_ei_event(
                     wheel_steps: None,
                 },
                 source: SourceKind::Touchpad,
-                time_us: evt.time,
+                time_us: now_us,
                 cursor: None,
             };
             let _ = driver.emit(&ce);
@@ -953,7 +962,7 @@ fn handle_ei_event(
                         wheel_steps: None,
                     },
                     source: SourceKind::Touchpad,
-                    time_us: evt.time,
+                    time_us: now_us,
                     cursor: None,
                 };
                 let _ = driver.emit(&ce);
@@ -971,7 +980,7 @@ fn handle_ei_event(
                         wheel_steps: None,
                     },
                     source: SourceKind::Touchpad,
-                    time_us: evt.time,
+                    time_us: now_us,
                     cursor: None,
                 };
                 let _ = driver.emit(&ce);
@@ -991,7 +1000,7 @@ fn handle_ei_event(
                 physical: true,
                 event: InputEvent::Key { code, pressed },
                 source: SourceKind::Keyboard,
-                time_us: evt.time,
+                time_us: now_us,
                 cursor: None,
             };
             let _ = driver.emit(&ce);
