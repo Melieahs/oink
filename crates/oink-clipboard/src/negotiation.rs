@@ -34,10 +34,8 @@ pub fn formats() -> dto::FormatSupport {
     );
     let namespaces = if cfg!(target_os = "macos") {
         vec!["mac-uti"]
-    } else if cfg!(windows) {
-        vec!["win-name", "win-cf"]
     } else {
-        vec![]
+        vec!["win-name", "win-cf"]
     };
     let media = if cfg!(windows) { 0..9 } else { 0..1 };
     dto::FormatSupport::from_raw(

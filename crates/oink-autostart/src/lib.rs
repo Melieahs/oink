@@ -15,6 +15,8 @@ use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(windows, test))]
@@ -179,20 +181,24 @@ fn registration_result(
 }
 
 fn user_status() -> LaunchAtLoginStatus {
+    #[cfg(target_os = "linux")]
+    return linux::status();
     #[cfg(target_os = "macos")]
     return macos::status();
     #[cfg(windows)]
     return windows::status();
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     LaunchAtLoginStatus::unavailable(LaunchAtLoginProblem::UnsupportedPlatform)
 }
 
 fn set_user_enabled(enabled: bool) -> Result<LaunchAtLoginStatus, String> {
+    #[cfg(target_os = "linux")]
+    return linux::set_enabled(enabled);
     #[cfg(target_os = "macos")]
     return macos::set_enabled(enabled);
     #[cfg(windows)]
     return windows::set_enabled(enabled);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = enabled;
         Err("unsupported_platform".into())
@@ -268,11 +274,13 @@ fn apply_enabled(
 
 /// 打开系统里管理登录项的设置页（macOS「系统设置 → 通用 → 登录项」、Windows「设置 → 应用 → 启动」）。
 pub fn open_system_settings() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    return linux::open_system_settings();
     #[cfg(target_os = "macos")]
     return macos::open_system_settings();
     #[cfg(windows)]
     return windows::open_system_settings();
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Err("unsupported_platform".into())
 }
 

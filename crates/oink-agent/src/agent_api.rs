@@ -102,7 +102,20 @@ fn detect_local_os_version() -> String {
     {
         "Windows".into()
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let rest = line.strip_prefix("PRETTY_NAME=")?;
+                    let trimmed = rest.trim().trim_matches('"').trim_matches('\'').trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+            })
+            .unwrap_or_else(|| "Linux".into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         std::env::consts::OS.into()
     }
