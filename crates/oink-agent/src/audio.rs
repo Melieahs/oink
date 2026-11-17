@@ -88,42 +88,42 @@ impl CaptureStream for Capture {
         }
     }
     fn finish(&mut self) -> Option<String> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             Capture::finish(self)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             None
         }
     }
     fn default_output_changed(&self) -> bool {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             Capture::default_output_changed(self)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             false
         }
     }
     fn local_controls_changed(&self) -> bool {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             Capture::local_controls_changed(self)
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             false
         }
     }
 
     fn restart_reason(&self) -> Option<String> {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         {
             Capture::restart_reason(self)
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             None
         }
@@ -263,7 +263,7 @@ impl AudioPlatform for UnitTestAudio {
     }
 }
 struct SystemAudio {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     recovery_dir: std::path::PathBuf,
 }
 impl AudioPlatform for SystemAudio {
@@ -303,7 +303,14 @@ impl AudioPlatform for SystemAudio {
             options.recovery_dir = Some(self.recovery_dir.clone());
             Capture::start_encoded(encoder, mute_source, options)
         };
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        let capture = {
+            if scope == CaptureScope::Global {
+                return Err("global capture scope is unsupported on Linux".into());
+            }
+            Capture::start_encoded(encoder, mute_source, self.recovery_dir.clone())
+        };
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let capture: Result<Capture, String> = {
             let _ = (encoder, mute_source, scope);
             Err("system capture unsupported".into())
@@ -340,14 +347,18 @@ impl AudioPlatform for SystemAudio {
         }
     }
     fn supports_default_following(&self) -> bool {
-        cfg!(target_os = "macos")
+        cfg!(any(target_os = "macos", target_os = "linux"))
     }
     fn default_output_id(&self) -> Option<String> {
         #[cfg(target_os = "macos")]
         {
             Capture::current_default_output_id().ok()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            oink_audio::linux_devices::default_output_id().ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             None
         }

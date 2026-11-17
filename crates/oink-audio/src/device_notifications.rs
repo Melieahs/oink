@@ -4,9 +4,9 @@
 #[cfg(windows)]
 #[path = "windows_devices.rs"]
 mod windows;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
@@ -81,7 +81,11 @@ pub fn generation() -> u64 {
     {
         crate::macos_devices::generation()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_devices::generation()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         #[cfg(windows)]
         windows::start();
@@ -93,20 +97,29 @@ pub fn generation() -> u64 {
 pub fn invalidate() {
     #[cfg(target_os = "macos")]
     crate::macos_devices::invalidate();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_devices::invalidate();
+        notify();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         GENERATION.fetch_add(1, Ordering::Release);
         notify();
     }
 }
 
-/// Changes only on a CoreAudio service-restart notification, not hotplug.
+/// Changes only on a CoreAudio/PipeWire service-restart notification, not hotplug.
 pub fn service_generation() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         Some(crate::macos_devices::service_generation())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Some(crate::linux_devices::service_generation())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }

@@ -10,6 +10,22 @@ fn main() {
     println!("cargo:rerun-if-changed=native/power.m");
     println!("cargo:rerun-if-changed=native/exit_volume.m");
     println!("cargo:rerun-if-changed=native/media_pause.m");
+    println!("cargo:rerun-if-changed=native/linux_audio.c");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        let mut pipewire = cc::Build::new();
+        pipewire
+            .file("native/linux_audio.c")
+            .include("/usr/include/pipewire-0.3")
+            .include("/usr/include/spa-0.2")
+            .define("_REENTRANT", None)
+            .flag("-std=c11")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .warnings(true);
+        pipewire.compile("oink_audio_linux");
+        println!("cargo:rustc-link-lib=pipewire-0.3");
+        println!("cargo:rustc-link-lib=m");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
             cc::Build::new()

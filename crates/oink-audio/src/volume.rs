@@ -646,6 +646,8 @@ mod tests {
 mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(target_os = "linux")]
+mod linux;
 /// Opens the exact selected output. No fallback to another/default device.
 pub fn open(output: &str, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Result<Box<dyn Endpoint>, Fault> {
     #[cfg(target_os = "macos")]
@@ -656,7 +658,11 @@ pub fn open(output: &str, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Resul
     {
         windows::open(output, wake)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::open(output, wake)
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (output, wake);
         Err(Fault {
