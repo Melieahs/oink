@@ -3,7 +3,7 @@
 use oink_agent::ipc::ServiceInfo;
 use oink_agent::remote::{EventsEnd, RemoteApi};
 use std::path::Path;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::process::Command;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -41,14 +41,14 @@ impl Startup {
         }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 程序入口：按命令行参数选择服务进程、停止服务或界面。返回 `None` 表示运行界面。
 pub fn dispatch_args() -> Option<ExitCode> {
     let arg = std::env::args().nth(1)?;
     match arg.as_str() {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         oink_agent::backend::REOPEN_FLAG => {
             let result = wait_previous_pair(&oink_foundation::paths::data_dir()).and_then(|()| {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -70,7 +70,7 @@ pub fn dispatch_args() -> Option<ExitCode> {
                 }
             })
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         SERVICE_ARG => {
             oink_agent::logs::init_service();
             Some(ExitCode::from(oink_agent::host::run_service()))
@@ -78,7 +78,7 @@ pub fn dispatch_args() -> Option<ExitCode> {
         // Logging starts inside: its roots are fixed only after the entry checks.
         #[cfg(windows)]
         PRELOGIN_ARG => Some(ExitCode::from(oink_agent::prelogin::run())),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         STOP_SERVICE_ARG => {
             oink_agent::logs::init();
             let dir = oink_foundation::paths::data_dir();
@@ -95,6 +95,40 @@ pub fn dispatch_args() -> Option<ExitCode> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_if_needed(api: &RemoteApi) -> Result<(), String> {
+    let mut child = match oink_agent::instance::is_running(api.data_dir()) {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+            let mut command = Command::new(exe);
+            command.arg(SERVICE_ARG);
+            if let Some(home) = std::env::var_os("OINK_HOME") {
+                command.env("OINK_HOME", home);
+            }
+            oink_agent::backend::launch::spawn_detached(&mut command)
+                .map_err(|e| format!("Linux backend launch failed: {e}"))?
+        }
+        None => return Err("backend_ownership_unavailable".into()),
+    };
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("backend exit query failed: {e}"))?
+        {
+            return Err(format!("backend_exited:{status}"));
+        }
+        if oink_agent::instance::is_running(api.data_dir()) == Some(true) && api.hello().is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("backend_start_timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

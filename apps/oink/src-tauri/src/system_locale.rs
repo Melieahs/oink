@@ -47,6 +47,31 @@ pub fn preferred_languages() -> Vec<String> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn preferred_languages() -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        let Ok(raw) = std::env::var(key) else { continue };
+        for part in raw.split(':') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("C") || trimmed.eq_ignore_ascii_case("POSIX") {
+                continue;
+            }
+            let base = trimmed.split(['.', '@']).next().unwrap_or("").replace('_', "-");
+            if !base.is_empty() && !out.contains(&base) {
+                out.push(base);
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push("en".into());
+    }
+    out
+}
+
 #[cfg(any(target_os = "macos", test))]
 pub fn auto_language() -> UiLanguage {
     UiLanguage::Auto.resolve(preferred_languages().first().map(String::as_str).unwrap_or(""))

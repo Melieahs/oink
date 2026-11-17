@@ -68,7 +68,7 @@ fn enqueue(app: &AppHandle, request: WindowRequest) {
             };
             #[cfg(windows)]
             let result = execute_request(&handle, request);
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             let result = {
                 let request_handle = handle.clone();
                 on_ui(&handle, move || execute_request(&request_handle, request))
@@ -172,7 +172,7 @@ pub fn shell_resize_panel(app: AppHandle, window: tauri::WebviewWindow, width: f
         };
         #[cfg(target_os = "macos")]
         crate::panel_macos::resize(&window, rect);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(panel) = app.get_webview_window("panel") {
             let _ = panel.set_size(tauri::PhysicalSize::new(rect.width, rect.height));
             let _ = panel.set_position(tauri::PhysicalPosition::new(rect.x, rect.y));
@@ -216,7 +216,7 @@ fn create_or_close_panel(app: &AppHandle, anchor: PanelAnchor) -> tauri::Result<
         .skip_taskbar(true)
         .visible(false)
         .focused(false);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.always_on_top(true);
     // Tauri/Wry clears both native and WebView backings. The macOS panel paints
     // while invisible and is destroyed on close, so no hidden view keeps running.
@@ -241,6 +241,14 @@ fn create_or_close_panel(app: &AppHandle, anchor: PanelAnchor) -> tauri::Result<
                 window.set_position(tauri::PhysicalPosition::new(rect.x, rect.y))?;
                 window.set_size(tauri::PhysicalSize::new(rect.width, rect.height))?;
                 show_windows(&window, OpenTrigger::Tray.activation())
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = handle;
+                window.set_position(tauri::PhysicalPosition::new(rect.x, rect.y))?;
+                window.set_size(tauri::PhysicalSize::new(rect.width, rect.height))?;
+                window.show()?;
+                focus_window(&window)
             }
         })
     });
@@ -350,7 +358,7 @@ fn create_normal(app: &AppHandle, view: View) -> tauri::Result<()> {
             // native control bounds via shell_titlebar_center: this inset alone
             // produces different visible centres on macOS 14 and 26.
             .traffic_light_position(tauri::LogicalPosition::new(18.0 + gutter, 24.0 + gutter));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let builder = builder.decorations(view == View::About).shadow(view != View::Main);
         #[cfg(windows)]
         let builder = if view == View::Main {
@@ -364,7 +372,7 @@ fn create_normal(app: &AppHandle, view: View) -> tauri::Result<()> {
         let builder = builder.initialization_script(format!(
             "Object.defineProperty(window, '__OINK_WINDOW_GENERATION__', {{value: {generation}}});"
         ));
-        let window = match builder.build() {
+        let _window = match builder.build() {
             Ok(window) => window,
             Err(error) => {
                 app.state::<Shell>().window_ready.lock().unwrap().forget(label);
@@ -373,12 +381,12 @@ fn create_normal(app: &AppHandle, view: View) -> tauri::Result<()> {
         };
         #[cfg(windows)]
         if view == View::Main {
-            crate::local_drop_windows::attach(&window)?;
+            crate::local_drop_windows::attach(&_window)?;
         }
         #[cfg(target_os = "macos")]
         if view == View::Main {
-            crate::main_window_macos::prepare(&window)?;
-            crate::local_drop::attach(&window)?;
+            crate::main_window_macos::prepare(&_window)?;
+            crate::local_drop::attach(&_window)?;
         }
         // React first acknowledges committed DOM/theme and fonts. On macOS,
         // show_normal then waits for WebKit's native drawing barrier while the
@@ -388,8 +396,10 @@ fn create_normal(app: &AppHandle, view: View) -> tauri::Result<()> {
         tracing::info!(view = label, "product window prepared");
         #[cfg(windows)]
         return finish_normal_windows(app, window, created, created && view == View::Main);
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         {
+            #[cfg(target_os = "linux")]
+            crate::app_icon::prepare_window(app, &window);
             let reveal = {
                 let shell = app.state::<Shell>();
                 let mut gate = shell.window_ready.lock().unwrap();
@@ -460,7 +470,7 @@ fn show_normal(_app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
     if window.is_visible()? && window.is_focused()? {
         return Ok(());
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::prepare_window(_app, window);
     #[cfg(not(windows))]
     window.unminimize()?;
@@ -514,6 +524,11 @@ fn show_windows(window: &tauri::WebviewWindow, activation: Activation) -> tauri:
         focus_window(window)?;
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn focus_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.set_focus()
 }
 
 #[cfg(windows)]

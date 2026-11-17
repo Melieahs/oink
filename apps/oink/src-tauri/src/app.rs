@@ -2,7 +2,7 @@
 use std::sync::{Arc, Mutex};
 
 use oink_agent::api::{self, AgentApi, ApiError, ApiEvent, Reply, Request};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State};
 
@@ -295,6 +295,11 @@ pub fn run() {
                 return;
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = crate::service::start_if_needed(&remote) {
+            tracing::error!(%error, "could not start Linux backend");
+            return;
+        }
         #[cfg(not(windows))]
         {
             if let Err(error) = crate::service::check_backend_ownership(&data_dir) {
@@ -416,6 +421,8 @@ pub fn run() {
                 crate::foreground_windows::install(&handle);
                 setup_tray(&handle)?;
             }
+            #[cfg(target_os = "linux")]
+            setup_tray(&handle)?;
             forward_events(&handle);
             crate::native_controls::initialize(&handle);
             #[cfg(windows)]
@@ -623,14 +630,15 @@ fn show_main_on_main(app: &AppHandle) {
     crate::shell::open_normal(app, crate::shell_policy::View::Main);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let icon = crate::app_icon::tray_image(app).map_err(|error| tauri::Error::Io(std::io::Error::other(error)))?;
     TrayIconBuilder::with_id("main")
         .icon(icon)
         .tooltip("Oink")
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "linux"))
         .build(app)?;
+    #[cfg(windows)]
     crate::tray_windows::install(app)?;
     crate::app_icon::tray_created(app);
     Ok(())
@@ -678,7 +686,7 @@ fn forward_events(app: &AppHandle) {
     let data_dir = oink_foundation::paths::data_dir();
     api.subscribe(Arc::new(move |ev: &ApiEvent| {
         if let ApiEvent::DeviceCards(view) = ev {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             crate::app_icon::device_cards(&handle, view);
             crate::native_controls::cards(&handle, view);
         }

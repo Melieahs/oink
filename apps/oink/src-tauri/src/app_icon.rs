@@ -16,7 +16,7 @@ pub(crate) struct AppIcon {
     applied: Mutex<Option<Appearance>>,
     #[cfg(windows)]
     windows: Mutex<std::collections::HashMap<String, platform::WindowIcons>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     tray: Mutex<Option<(Appearance, u32, oink_agent::tray::TrayLook)>>,
 }
 
@@ -25,7 +25,7 @@ struct Settings {
     mode: ThemeMode,
     accent: ThemeAccent,
     system_dark: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     tray_presentation: oink_agent::tray::TrayPresentation,
 }
 
@@ -44,7 +44,7 @@ pub(crate) fn initialize(app: &AppHandle) {
             Ok(value) => preferences(app, &value),
             Err(error) => tracing::warn!(%error, "initial application appearance unavailable"),
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         match api.device_cards() {
             Ok(view) => {
                 app.state::<AppIcon>()
@@ -57,7 +57,7 @@ pub(crate) fn initialize(app: &AppHandle) {
             Err(error) => tracing::warn!(%error, "initial tray state unavailable"),
         }
     }
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     {
         let watched = app.clone();
         oink_agent::appearance::watch_system_theme(move |dark| {
@@ -88,7 +88,7 @@ pub(crate) fn theme_changed(app: &AppHandle, theme: tauri::Theme) {
 pub(crate) fn refresh(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     dock(app, false);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let state = app.state::<AppIcon>();
         state.settings.lock().unwrap().system_dark = oink_agent::appearance::system_dark();
@@ -134,15 +134,16 @@ pub(crate) fn dock(app: &AppHandle, force: bool) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn tray_created(app: &AppHandle) {
+    #[cfg(windows)]
     if let Err(error) = platform::watch_tray_metrics(app) {
         tracing::warn!(%error, "tray display notifications unavailable");
     }
     refresh(app);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn tray_image(app: &AppHandle) -> Result<tauri::image::Image<'static>, String> {
     let state = app.state::<AppIcon>();
     let mut settings = state.settings.lock().unwrap();
@@ -156,15 +157,19 @@ pub(crate) fn tray_image(app: &AppHandle) -> Result<tauri::image::Image<'static>
     tauri::image::Image::from_bytes(&png).map_err(|e| e.to_string())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn tray_appearance(settings: &Settings) -> Appearance {
+    #[cfg(windows)]
+    let dark = oink_agent::appearance::taskbar_dark();
+    #[cfg(target_os = "linux")]
+    let dark = oink_agent::appearance::system_dark();
     Appearance {
-        dark: oink_agent::appearance::taskbar_dark(),
+        dark,
         accent: settings.appearance().accent,
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn device_cards(app: &AppHandle, view: &oink_agent::device_cards::DeviceCardsView) {
     let view = view.clone();
     crate::app::on_main(app, move |app| {
@@ -178,15 +183,37 @@ pub(crate) fn device_cards(app: &AppHandle, view: &oink_agent::device_cards::Dev
     });
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn prepare_window(app: &AppHandle, window: &tauri::WebviewWindow) {
     let state = app.state::<AppIcon>();
     let mut settings = state.settings.lock().unwrap();
     settings.system_dark = oink_agent::appearance::system_dark();
     let appearance = settings.appearance();
     drop(settings);
+    #[cfg(windows)]
     if let Err(error) = platform::apply(&mut state.windows.lock().unwrap(), window, appearance) {
         tracing::warn!(%error, "could not update window/taskbar icons");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = platform::apply(window, appearance) {
+        tracing::warn!(%error, "could not update Linux window icon");
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+
+    pub(super) fn tray_size(_app: &AppHandle) -> u32 {
+        32
+    }
+
+    pub(super) fn apply(window: &tauri::WebviewWindow, appearance: Appearance) -> Result<(), String> {
+        let png = render(Artwork::Windows, appearance, 128)?
+            .encode_png()
+            .map_err(|e| e.to_string())?;
+        let icon = tauri::image::Image::from_bytes(&png).map_err(|e| e.to_string())?;
+        window.set_icon(icon).map_err(|e| e.to_string())
     }
 }
 

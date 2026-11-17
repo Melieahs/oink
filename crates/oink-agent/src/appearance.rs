@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 pub use platform::taskbar_dark;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub use platform::{system_dark, watch_system_theme};
 
 #[cfg(target_os = "macos")]
@@ -167,6 +167,72 @@ mod platform {
             }
             // SAFETY: key was opened here and is no longer borrowed.
             let _ = unsafe { RegCloseKey(key) };
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    fn kde_dark() -> Option<bool> {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
+        let text = std::fs::read_to_string(config_dir.join("kdeglobals")).ok()?;
+        let mut in_general = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_general = trimmed.eq_ignore_ascii_case("[General]");
+                continue;
+            }
+            if in_general
+                && let Some(val) = trimmed
+                    .strip_prefix("ColorScheme=")
+                    .or_else(|| trimmed.strip_prefix("ColorScheme ="))
+            {
+                return Some(val.to_ascii_lowercase().contains("dark"));
+            }
+        }
+        None
+    }
+
+    fn gnome_dark() -> Option<bool> {
+        let output = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Some(text.contains("prefer-dark"))
+    }
+
+    pub fn system_dark() -> bool {
+        if let Some(dark) = kde_dark() {
+            return dark;
+        }
+        if let Some(dark) = gnome_dark() {
+            return dark;
+        }
+        std::env::var("GTK_THEME")
+            .ok()
+            .is_some_and(|theme| theme.to_ascii_lowercase().contains("dark"))
+    }
+
+    pub fn watch_system_theme(changed: impl Fn(bool) + Send + Sync + 'static) {
+        std::thread::spawn(move || {
+            changed(system_dark());
         });
     }
 }
