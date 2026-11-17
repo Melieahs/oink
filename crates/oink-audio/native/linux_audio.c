@@ -626,7 +626,7 @@ static void register_source_node(uint32_t id, const struct spa_dict *props, cons
     slot->priority = priority;
     slot->is_virtual = is_virtual;
     slot->built_in = built_in;
-    slot->channels = 1;
+    slot->channels = 0;
     snprintf(slot->name, sizeof(slot->name), "%s", name);
     snprintf(slot->description, sizeof(slot->description), "%s", desc);
     notify_devices_changed_locked();
