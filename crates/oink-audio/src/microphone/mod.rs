@@ -3,16 +3,23 @@
 //! Policy, demand leases and media transport belong to the agent's microphone actor.
 #[cfg(any(target_os = "macos", windows))]
 mod capture;
+#[cfg(not(target_os = "linux"))]
 mod resample;
 mod selection;
 pub mod session;
 pub use selection::{DefaultInputHistory, InputCandidate, InputSelection, SelectionError};
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 mod windows_default;
 #[cfg(any(target_os = "macos", windows))]
 pub use capture::{Capture, default_input, input_candidates, inputs, switch_default_input, virtual_output};
+#[cfg(target_os = "linux")]
+pub use linux::{
+    Capture, DemandMonitor, default_input, input_candidates, inputs, switch_default_input, virtual_output,
+};
 #[cfg(target_os = "macos")]
 pub mod macos;
 
@@ -25,7 +32,9 @@ impl InputDevice {
     /// Forwarding loopbacks cannot be captured as a microphone source, including
     /// when the OS default input points at our own virtual recording endpoint.
     pub fn is_forwarding_loopback(&self) -> bool {
-        self.id.ends_with(MAC_INPUT_UID) || self.id.ends_with("com.across.microphone.input.v1")
+        self.id.ends_with(MAC_INPUT_UID)
+            || self.id.ends_with("com.across.microphone.input.v1")
+            || self.id.ends_with("oink.microphone.input")
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -54,9 +63,9 @@ pub const MAC_FEED_UID: &str = "com.hachiwii.oink.microphone.feed.v1";
 pub fn permission() -> Permission {
     #[cfg(target_os = "macos")]
     return macos::permission();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return Permission::SystemControlled;
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     Permission::Unsupported
 }
 
@@ -83,11 +92,11 @@ pub fn request_permission() -> Result<(), String> {
     Err("microphone authorization is managed by the operating system".into())
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn inputs() -> Result<Vec<InputDevice>, String> {
     Ok(Vec::new())
 }
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub fn virtual_output() -> Result<VirtualOutput, String> {
     Ok(VirtualOutput::Unsupported)
 }

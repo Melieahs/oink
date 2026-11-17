@@ -29,9 +29,11 @@ struct OinkCaptureOpaque {
 }
 
 unsafe extern "C" {
-    fn oink_linux_audio_capture_start(
-        target_sink: *const c_char,
+    fn oink_linux_audio_capture_start_ex(
+        target_name: *const c_char,
+        capture_sink: bool,
         sample_rate: u32,
+        requested_frames: u32,
         samples_fn: OinkCaptureSamplesFn,
         tick_fn: OinkCaptureTickFn,
         error_fn: OinkCaptureErrorFn,
@@ -39,6 +41,7 @@ unsafe extern "C" {
         error: *mut c_char,
         error_cap: usize,
     ) -> *mut OinkCaptureOpaque;
+    fn oink_linux_audio_capture_check_invalidated(cap: *mut OinkCaptureOpaque) -> bool;
     fn oink_linux_audio_capture_stop(cap: *mut OinkCaptureOpaque);
 }
 
@@ -268,11 +271,142 @@ extern "C" fn capture_error_trampoline(
     crate::device_notifications::notify();
 }
 
-pub struct Capture {
+pub(crate) struct PipeWireCaptureStream {
     raw: *mut OinkCaptureOpaque,
     ctx: *mut CaptureContext,
+    pub(crate) default_changed: Arc<AtomicBool>,
+    invalidated: AtomicBool,
+}
+
+// SAFETY: `PipeWireCaptureStream` owns native PipeWire stream and tears down its loop before dropping context.
+unsafe impl Send for PipeWireCaptureStream {}
+
+impl PipeWireCaptureStream {
+    pub(crate) fn start(
+        target_name: &str,
+        capture_sink: bool,
+        requested_frames: u32,
+        encoder: Encoder,
+    ) -> Result<Self, String> {
+        let c_target = CString::new(target_name).map_err(|_| "invalid PipeWire capture target".to_string())?;
+        let encoder_rate = encoder.config().sample_rate;
+        let default_changed = Arc::new(AtomicBool::new(false));
+        let ctx_ptr = Box::into_raw(Box::new(CaptureContext {
+            encoder: UnsafeCell::new(Box::new(encoder)),
+            last_callback: UnsafeCell::new(None),
+            error: Mutex::new(None),
+            restart_reason: Mutex::new(None),
+            default_changed: Arc::clone(&default_changed),
+        }));
+
+        let mut error = [0 as c_char; 256];
+        // SAFETY: Valid C pointers and writable error buffer; on failure `ctx_ptr` is reclaimed below.
+        let raw = unsafe {
+            oink_linux_audio_capture_start_ex(
+                c_target.as_ptr(),
+                capture_sink,
+                encoder_rate,
+                requested_frames,
+                samples_trampoline,
+                tick_trampoline,
+                capture_error_trampoline,
+                ctx_ptr.cast(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if raw.is_null() {
+            // SAFETY: Stream did not start, reclaim `ctx_ptr`.
+            drop(unsafe { Box::from_raw(ctx_ptr) });
+            return Err(cstr_to_string(&error));
+        }
+
+        Ok(Self {
+            raw,
+            ctx: ctx_ptr,
+            default_changed,
+            invalidated: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn error(&self) -> Option<String> {
+        if self.ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` remains live until `stop`/drop.
+        unsafe { &*self.ctx }
+            .error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub(crate) fn restart_reason(&self) -> Option<String> {
+        if self.ctx.is_null() {
+            return None;
+        }
+        // SAFETY: `ctx` remains live until `stop`/drop.
+        unsafe { &*self.ctx }
+            .restart_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub(crate) fn set_restart_reason_if_empty(&self, reason: &str) {
+        if self.ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` remains live until `stop`/drop.
+        let context = unsafe { &*self.ctx };
+        if let Ok(mut slot) = context.restart_reason.lock()
+            && slot.is_none()
+        {
+            *slot = Some(reason.to_owned());
+        }
+    }
+
+    pub(crate) fn device_invalidated(&self) -> bool {
+        if self.invalidated.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.raw.is_null() {
+            // SAFETY: `raw` remains valid until `stop`.
+            if unsafe { oink_linux_audio_capture_check_invalidated(self.raw) } {
+                self.invalidated.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn mark_invalidated(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: Stops capture loop and destroys stream before tearing down context.
+            unsafe { oink_linux_audio_capture_stop(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+        if !self.ctx.is_null() {
+            // SAFETY: Loop has exited, so no callbacks remain running.
+            drop(unsafe { Box::from_raw(self.ctx) });
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for PipeWireCaptureStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct Capture {
+    stream: PipeWireCaptureStream,
     initial_sink_name: String,
-    default_changed: Arc<AtomicBool>,
     local_controls_changed: Arc<AtomicBool>,
     source_muted: Arc<AtomicBool>,
     lease: Option<Lease<PipeWireMuteBackend>>,
@@ -289,9 +423,6 @@ impl std::fmt::Debug for Capture {
     }
 }
 
-// SAFETY: `Capture` owns native resources exclusively and stops the PipeWire loop before dropping context.
-unsafe impl Send for Capture {}
-
 impl Capture {
     pub fn start_encoded(encoder: Encoder, mute_source: bool, recovery_dir: PathBuf) -> Result<Self, String> {
         let (sink_name, sink_rate) = linux_devices::default_sink_and_rate()?;
@@ -306,36 +437,13 @@ impl Capture {
             None
         };
 
-        let c_sink = CString::new(sink_name.as_str()).map_err(|_| "invalid PipeWire sink name".to_string())?;
-        let default_changed = Arc::new(AtomicBool::new(false));
-        let ctx_ptr = Box::into_raw(Box::new(CaptureContext {
-            encoder: UnsafeCell::new(Box::new(encoder)),
-            last_callback: UnsafeCell::new(None),
-            error: Mutex::new(None),
-            restart_reason: Mutex::new(None),
-            default_changed: Arc::clone(&default_changed),
-        }));
-
-        let mut error = [0 as c_char; 256];
-        // SAFETY: Valid C pointers and writable error buffer; on failure `ctx_ptr` is reclaimed below.
-        let raw = unsafe {
-            oink_linux_audio_capture_start(
-                c_sink.as_ptr(),
-                encoder_rate,
-                samples_trampoline,
-                tick_trampoline,
-                capture_error_trampoline,
-                ctx_ptr.cast(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let stream = match PipeWireCaptureStream::start(&sink_name, true, 0, encoder) {
+            Ok(stream) => stream,
+            Err(err) => {
+                drop(lease);
+                return Err(err);
+            }
         };
-        if raw.is_null() {
-            // SAFETY: Stream did not start, reclaim `ctx_ptr`.
-            drop(unsafe { Box::from_raw(ctx_ptr) });
-            drop(lease);
-            return Err(cstr_to_string(&error));
-        }
 
         let info = CaptureInfo {
             diagnostics: serde_json::json!({
@@ -352,10 +460,8 @@ impl Capture {
         };
 
         Ok(Self {
-            raw,
-            ctx: ctx_ptr,
+            stream,
             initial_sink_name: sink_name,
-            default_changed,
             local_controls_changed: Arc::new(AtomicBool::new(false)),
             source_muted: Arc::new(AtomicBool::new(mute_source)),
             lease,
@@ -379,22 +485,14 @@ impl Capture {
     }
 
     pub fn default_output_changed(&self) -> bool {
-        if self.default_changed.load(Ordering::Acquire) {
+        if self.stream.default_changed.load(Ordering::Acquire) {
             return true;
         }
         if let Ok((current, _)) = linux_devices::default_sink_and_rate()
             && current != self.initial_sink_name
         {
-            self.default_changed.store(true, Ordering::Release);
-            if !self.ctx.is_null() {
-                // SAFETY: `ctx` remains valid until `finish`/drop stops the native stream.
-                let context = unsafe { &*self.ctx };
-                if let Ok(mut reason) = context.restart_reason.lock()
-                    && reason.is_none()
-                {
-                    *reason = Some("default audio output changed".into());
-                }
-            }
+            self.stream.default_changed.store(true, Ordering::Release);
+            self.stream.set_restart_reason_if_empty("default audio output changed");
             return true;
         }
         false
@@ -415,40 +513,15 @@ impl Capture {
     }
 
     pub fn restart_reason(&self) -> Option<String> {
-        if self.ctx.is_null() {
-            return None;
-        }
-        // SAFETY: `ctx` remains live until `finish`/drop.
-        unsafe { &*self.ctx }
-            .restart_reason
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        self.stream.restart_reason()
     }
 
     pub fn error(&self) -> Option<String> {
-        if self.ctx.is_null() {
-            return None;
-        }
-        // SAFETY: `ctx` remains live until `finish`/drop.
-        unsafe { &*self.ctx }
-            .error
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        self.stream.error()
     }
 
     pub fn finish(&mut self) -> Option<String> {
-        if !self.raw.is_null() {
-            // SAFETY: Stops capture loop and destroys stream before tearing down context/lease.
-            unsafe { oink_linux_audio_capture_stop(self.raw) };
-            self.raw = std::ptr::null_mut();
-        }
-        if !self.ctx.is_null() {
-            // SAFETY: Loop has exited, so no callbacks remain running.
-            drop(unsafe { Box::from_raw(self.ctx) });
-            self.ctx = std::ptr::null_mut();
-        }
+        self.stream.stop();
         if let Some(mut lease) = self.lease.take() {
             self.source_muted.store(false, Ordering::Release);
             if let Err(err) = lease.finish() {
