@@ -808,16 +808,32 @@ fn release_held_local(
     }
 }
 
-fn flush_pending_motion(pending_motion: &mut Option<(f64, f64, u64)>, driver: &mut TargetDriver) {
-    if let Some((dx, dy, time_us)) = pending_motion.take() {
-        let ce = CapturedEvent {
+fn emit_pointer_motion(driver: &mut TargetDriver, dx: f64, dy: f64, time_us: u64) {
+    if dx != 0.0 || dy != 0.0 {
+        // Wayland EIS InputCapture provides a single relative motion stream; mirror
+        // macOS/Windows by feeding RawPointerDelta so game mode can forward RelativeMotion.
+        let raw = CapturedEvent {
             physical: true,
-            event: InputEvent::PointerDelta { dx, dy },
+            event: InputEvent::RawPointerDelta { dx, dy },
             source: SourceKind::Mouse,
             time_us,
             cursor: None,
         };
-        let _ = driver.emit(&ce);
+        let _ = driver.emit(&raw);
+    }
+    let ce = CapturedEvent {
+        physical: true,
+        event: InputEvent::PointerDelta { dx, dy },
+        source: SourceKind::Mouse,
+        time_us,
+        cursor: None,
+    };
+    let _ = driver.emit(&ce);
+}
+
+fn flush_pending_motion(pending_motion: &mut Option<(f64, f64, u64)>, driver: &mut TargetDriver) {
+    if let Some((dx, dy, time_us)) = pending_motion.take() {
+        emit_pointer_motion(driver, dx, dy, time_us);
     }
 }
 
@@ -877,17 +893,7 @@ fn handle_ei_event(
             }
         }
         EiEvent::PointerMotion(evt) if active => {
-            let ce = CapturedEvent {
-                physical: true,
-                event: InputEvent::PointerDelta {
-                    dx: f64::from(evt.dx),
-                    dy: f64::from(evt.dy),
-                },
-                source: SourceKind::Mouse,
-                time_us: now_us,
-                cursor: None,
-            };
-            let _ = driver.emit(&ce);
+            emit_pointer_motion(driver, f64::from(evt.dx), f64::from(evt.dy), now_us);
         }
         EiEvent::Button(evt) if active => {
             let Some(button) = keymap::evdev_to_button(evt.button) else {
@@ -1006,5 +1012,59 @@ fn handle_ei_event(
             let _ = driver.emit(&ce);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn pointer_motion_emits_raw_and_pointer_deltas_in_order() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let notify = Arc::new(Notify::new());
+        let handler: EventHandler = Arc::new(move |ev| {
+            seen_cb.lock().unwrap().push(ev.clone());
+            Disposition::Swallow
+        });
+        let mut driver = TargetDriver::new(CaptureTarget::Handler(handler), notify);
+
+        let mut pending = Some((12.5, -4.25, 99_000));
+        flush_pending_motion(&mut pending, &mut driver);
+        assert!(pending.is_none());
+
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].event,
+            InputEvent::RawPointerDelta { dx: 12.5, dy: -4.25 }
+        );
+        assert_eq!(
+            events[1].event,
+            InputEvent::PointerDelta { dx: 12.5, dy: -4.25 }
+        );
+        assert_eq!(events[0].time_us, 99_000);
+        assert_eq!(events[1].time_us, 99_000);
+        assert!(events[0].physical && events[1].physical);
+    }
+
+    #[test]
+    fn zero_pointer_motion_skips_raw_delta() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let notify = Arc::new(Notify::new());
+        let handler: EventHandler = Arc::new(move |ev| {
+            seen_cb.lock().unwrap().push(ev.clone());
+            Disposition::Swallow
+        });
+        let mut driver = TargetDriver::new(CaptureTarget::Handler(handler), notify);
+
+        emit_pointer_motion(&mut driver, 0.0, 0.0, 123);
+
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, InputEvent::PointerDelta { dx: 0.0, dy: 0.0 });
     }
 }
