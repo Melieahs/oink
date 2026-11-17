@@ -759,11 +759,12 @@ impl Task {
             .id()
             .and_then(oink_clipboard::wire::local_offer_id)
             .map_err(|_| E::Unsupported)?;
-        let target = if cfg!(target_os = "macos") {
-            oink_foundation::clipboard::ClipPlatform::Mac
-        } else {
-            oink_foundation::clipboard::ClipPlatform::Windows
+        let source_platform = match raw.platform().ok().as_ref().map(|t| t.0.as_str()) {
+            Some("macos") => oink_foundation::clipboard::ClipPlatform::Mac,
+            Some("windows") => oink_foundation::clipboard::ClipPlatform::Windows,
+            _ => oink_foundation::clipboard::ClipPlatform::Unknown,
         };
+        let target = self.backend.remote_target(source_platform);
         let existing = self
             .shared
             .native_target

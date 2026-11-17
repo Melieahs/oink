@@ -119,6 +119,8 @@ pub type FileReader = Box<dyn std::io::Read + Send>;
 pub mod copy_diagnostics;
 pub mod dnd;
 pub mod formats;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -273,6 +275,18 @@ pub trait ClipboardBackend: Send + Sync {
     /// 一次性写入多种表示形式，透传原始隐私标记（无显式标记时用旧 `sensitivity`），返回写入后的变化计数
     /// （同步逻辑用它识别「这次变化是自己写的」，防止回环）。
     fn write(&self, items: &[ClipData], sensitivity: Sensitivity) -> Result<u64, ClipboardError>;
+    /// Target platform requested when pulling foreign clipboard offers.
+    fn remote_target(
+        &self,
+        source: oink_foundation::clipboard::ClipPlatform,
+    ) -> oink_foundation::clipboard::ClipPlatform {
+        let _ = source;
+        if cfg!(target_os = "macos") {
+            oink_foundation::clipboard::ClipPlatform::Mac
+        } else {
+            oink_foundation::clipboard::ClipPlatform::Windows
+        }
+    }
     /// 注册变化回调（macOS 没有通知，由实现轮询 `changeCount`，间隔 ≤ 250 ms）。
     fn watch(&self, on_change: ChangeHandler) -> Result<(), ClipboardError>;
     /// Suspend platform observation, preserving registrations for explicit resume.
@@ -358,6 +372,8 @@ pub fn named_pasteboard_backend(name: &str) -> Result<Box<dyn ClipboardBackend>,
 
 /// 创建本机平台的实现。
 pub fn platform_backend() -> Result<Box<dyn ClipboardBackend>, ClipboardError> {
+    #[cfg(target_os = "linux")]
+    return linux::backend();
     #[cfg(target_os = "macos")]
     return macos::backend();
     #[cfg(windows)]

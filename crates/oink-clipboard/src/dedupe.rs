@@ -36,12 +36,15 @@ pub const UNIVERSAL_CLIPBOARD: &str = "com.apple.is-remote-clipboard";
 /// nspasteboard.org source-application annotation: metadata, not content.
 const SOURCE_ANNOTATION: &str = "org.nspasteboard.source";
 /// Oink clip marker (encoding in `oink_foundation::clipboard_marker`).
-pub use oink_foundation::clipboard_marker::{MARKER_APPLE as MARKER_MAC, MARKER_BYTES, MARKER_WINDOWS};
+pub use oink_foundation::clipboard_marker::{MARKER_APPLE as MARKER_MAC, MARKER_BYTES, MARKER_LINUX, MARKER_WINDOWS};
 
 pub fn is_marker(format: &NativeFormat) -> bool {
     match format {
         NativeFormat::Mac(name) => name == MARKER_MAC,
         NativeFormat::WindowsRegistered(name) => name.eq_ignore_ascii_case(MARKER_WINDOWS),
+        NativeFormat::Unknown(name) => name
+            .strip_prefix("linux:")
+            .is_some_and(|mime| mime.eq_ignore_ascii_case(MARKER_LINUX)),
         _ => false,
     }
 }
@@ -196,6 +199,9 @@ fn preferred<'a>(reps: impl Iterator<Item = &'a Representation>, names: &[&str])
             NativeFormat::Mac(name) | NativeFormat::WindowsRegistered(name) => {
                 names.iter().any(|n| n.eq_ignore_ascii_case(name))
             }
+            NativeFormat::Unknown(name) => name
+                .strip_prefix("linux:")
+                .is_some_and(|mime| names.iter().any(|n| n.eq_ignore_ascii_case(mime))),
             NativeFormat::WindowsPredefined(13) => names.contains(&"CF_UNICODETEXT"),
             _ => false,
         })
@@ -291,7 +297,15 @@ pub fn fingerprint(provider: &dyn Provider, external: bool) -> Fingerprint {
         };
         match entry.class {
             DigestClass::Text => {
-                let Some(rep) = preferred(reps(), &["public.utf8-plain-text", "CF_UNICODETEXT"]) else {
+                let Some(rep) = preferred(
+                    reps(),
+                    &[
+                        "public.utf8-plain-text",
+                        "CF_UNICODETEXT",
+                        "text/plain;charset=utf-8",
+                        "text/plain",
+                    ],
+                ) else {
                     continue;
                 };
                 let Some(bytes) = read_limited(provider, rep, rules::TEXT_DIGEST_BYTES) else {
@@ -304,7 +318,7 @@ pub fn fingerprint(provider: &dyn Provider, external: bool) -> Fingerprint {
                 }
             }
             DigestClass::Image => {
-                let Some(rep) = preferred(reps(), &["public.png", "PNG"]) else {
+                let Some(rep) = preferred(reps(), &["public.png", "PNG", "image/png"]) else {
                     continue;
                 };
                 let Some(bytes) = read_limited(provider, rep, rules::IMAGE_DIGEST_BYTES) else {

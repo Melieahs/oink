@@ -30,6 +30,12 @@ png = "0.18"
 # Native content transfers run on ordinary background tasks.
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "tiff", "png"] }
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 block2 = "0.6"
