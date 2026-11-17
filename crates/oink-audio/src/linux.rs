@@ -437,7 +437,7 @@ impl Capture {
             None
         };
 
-        let stream = match PipeWireCaptureStream::start(&sink_name, true, 0, encoder) {
+        let stream = match PipeWireCaptureStream::start(&sink_name, true, 512, encoder) {
             Ok(stream) => stream,
             Err(err) => {
                 drop(lease);

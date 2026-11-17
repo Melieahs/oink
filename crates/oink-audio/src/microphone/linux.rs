@@ -1,5 +1,5 @@
 //! PipeWire microphone source capture, virtual microphone loopback, and demand monitor.
-use super::{CaptureInfo, Demand, FRAMES_PER_BLOCK, InputCandidate, InputDevice, Permission, StartPermit, VirtualOutput, permission};
+use super::{CaptureInfo, Demand, InputCandidate, InputDevice, Permission, StartPermit, VirtualOutput, permission};
 use crate::linux::PipeWireCaptureStream;
 use crate::linux_devices::{self, VIRTUAL_MIC_FEED_NODE, VIRTUAL_MIC_INPUT_NODE};
 use std::sync::{
@@ -157,7 +157,7 @@ impl Capture {
             .find(|s| s.id == id)
             .ok_or("selected microphone is unavailable")?;
 
-        let stream = PipeWireCaptureStream::start(raw_name, false, FRAMES_PER_BLOCK as u32, encoder)?;
+        let stream = PipeWireCaptureStream::start(raw_name, false, 512, encoder)?;
         let info = CaptureInfo {
             device: candidate.input,
             backend: "pipewire_source",
@@ -227,16 +227,40 @@ mod tests {
         }
 
         if let Some(hw) = candidates.iter().find(|c| c.physical && !c.forwarding_loopback) {
-            let (encoder, _encoded) = channel(crate::dsp::Config::low_latency_opus(), 100, false).expect("encoder");
+            use std::sync::atomic::AtomicU64;
+            let (encoder, mut encoded) = channel(crate::dsp::Config::low_latency_opus(), 100, false).expect("encoder");
             let permit = StartPermit {
                 user_enabled: true,
                 receiver_has_consumer: true,
                 audible: true,
             };
+            let captured_pkts = Arc::new(AtomicU64::new(0));
+            let prev_ord = Arc::new(AtomicU64::new(0));
+            let ord_gaps = Arc::new(AtomicU64::new(0));
+            let w_pkts = Arc::clone(&captured_pkts);
+            let w_prev_ord = Arc::clone(&prev_ord);
+            let w_gaps = Arc::clone(&ord_gaps);
+            encoded.set_packet_writer(Arc::new(move |pkt| {
+                if !pkt.sleep {
+                    let prev = w_prev_ord.swap(pkt.ordinal, Ordering::Relaxed);
+                    if prev != 0 && pkt.ordinal != prev + 1 {
+                        w_gaps.fetch_add(1, Ordering::Relaxed);
+                    }
+                    w_pkts.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            }));
             let mut capture = Capture::start(&hw.input.id, permit, encoder).expect("start PipeWire mic capture");
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut discarded_total = 0usize;
+            while let Some(obs) = encoded.observation() {
+                discarded_total += obs.discarded_samples;
+            }
             assert_eq!(capture.error(), None);
             assert!(!capture.device_invalidated());
+            assert_eq!(discarded_total, 0);
+            assert_eq!(ord_gaps.load(Ordering::Relaxed), 0);
+            assert!(captured_pkts.load(Ordering::Relaxed) > 0);
             capture.stop();
         }
     }

@@ -1939,6 +1939,7 @@ typedef struct OinkCapture {
     struct spa_source *tick_timer;
 
     pthread_mutex_t mu;
+    pthread_mutex_t callback_mu;
     pthread_cond_t cv;
     bool ready;
     bool stopped;
@@ -1954,11 +1955,18 @@ typedef struct OinkCapture {
     void *rust_ctx;
 
     uint32_t requested_rate;
-    uint32_t sample_rate;
-    uint32_t channels;
+    atomic_uint_fast32_t sample_rate;
+    atomic_uint_fast32_t channels;
+    atomic_uint_fast64_t last_process_ns;
     atomic_uint_fast64_t devices_gen_at_start;
     bool error_reported;
 } OinkCapture;
+
+static uint64_t monotonic_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * OINK_NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
 
 static bool capture_target_exists_now(const OinkCapture *cap) {
     if (!cap->target_name[0]) {
@@ -2045,14 +2053,12 @@ static void on_capture_param_changed(void *data, uint32_t id, const struct spa_p
     }
     struct spa_audio_info_raw info;
     if (spa_format_audio_raw_parse(param, &info) >= 0) {
-        pthread_mutex_lock(&cap->mu);
         if (info.rate > 0) {
-            cap->sample_rate = info.rate;
+            atomic_store_explicit(&cap->sample_rate, info.rate, memory_order_release);
         }
         if (info.channels > 0) {
-            cap->channels = info.channels;
+            atomic_store_explicit(&cap->channels, info.channels, memory_order_release);
         }
-        pthread_mutex_unlock(&cap->mu);
     }
 }
 
@@ -2063,9 +2069,16 @@ static void on_capture_process(void *data) {
         return;
     }
     struct spa_data *d = &b->buffer->datas[0];
-    uint32_t channels = cap->channels ? cap->channels : OINK_DEFAULT_CHANNELS;
-    uint32_t sample_rate = cap->sample_rate ? cap->sample_rate : cap->requested_rate;
+    uint32_t channels = atomic_load_explicit(&cap->channels, memory_order_acquire);
+    if (channels == 0) {
+        channels = OINK_DEFAULT_CHANNELS;
+    }
+    uint32_t sample_rate = atomic_load_explicit(&cap->sample_rate, memory_order_acquire);
+    if (sample_rate == 0) {
+        sample_rate = cap->requested_rate;
+    }
     (void)sample_rate;
+    atomic_store_explicit(&cap->last_process_ns, monotonic_now_ns(), memory_order_relaxed);
     if (d->data && d->chunk && d->chunk->size > 0 && d->maxsize > 0) {
         uint32_t offset = d->chunk->offset % d->maxsize;
         uint32_t avail = d->maxsize - offset;
@@ -2088,7 +2101,9 @@ static void on_capture_process(void *data) {
             }
             bool discontinuity = (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0;
             const float *samples = (const float *)((const uint8_t *)d->data + offset);
+            pthread_mutex_lock(&cap->callback_mu);
             cap->samples_fn(cap->rust_ctx, samples, aligned / sizeof(float), delay_ns, discontinuity);
+            pthread_mutex_unlock(&cap->callback_mu);
         }
     }
     pw_stream_queue_buffer(cap->stream, b);
@@ -2097,8 +2112,17 @@ static void on_capture_process(void *data) {
 static void on_capture_timer(void *data, uint64_t expirations) {
     (void)expirations;
     OinkCapture *cap = (OinkCapture *)data;
-    if (cap->tick_fn) {
+    if (!cap->tick_fn) {
+        return;
+    }
+    uint64_t last = atomic_load_explicit(&cap->last_process_ns, memory_order_relaxed);
+    uint64_t now = monotonic_now_ns();
+    if (last != 0 && now >= last && (now - last) < 50000000ULL) {
+        return;
+    }
+    if (pthread_mutex_trylock(&cap->callback_mu) == 0) {
         cap->tick_fn(cap->rust_ctx);
+        pthread_mutex_unlock(&cap->callback_mu);
     }
 }
 
@@ -2135,6 +2159,7 @@ OinkCapture *oink_linux_audio_capture_start_ex(
         return NULL;
     }
     pthread_mutex_init(&cap->mu, NULL);
+    pthread_mutex_init(&cap->callback_mu, NULL);
     pthread_cond_init(&cap->cv, NULL);
     cap->samples_fn = samples_fn;
     cap->tick_fn = tick_fn;
@@ -2142,8 +2167,9 @@ OinkCapture *oink_linux_audio_capture_start_ex(
     cap->rust_ctx = rust_ctx;
     cap->capture_sink = capture_sink;
     cap->requested_rate = sample_rate ? sample_rate : OINK_DEFAULT_RATE;
-    cap->sample_rate = cap->requested_rate;
-    cap->channels = OINK_DEFAULT_CHANNELS;
+    atomic_init(&cap->sample_rate, cap->requested_rate);
+    atomic_init(&cap->channels, OINK_DEFAULT_CHANNELS);
+    atomic_init(&cap->last_process_ns, 0);
     if (target_name && target_name[0]) {
         snprintf(cap->target_name, sizeof(cap->target_name), "%s", target_name);
     }
@@ -2151,6 +2177,7 @@ OinkCapture *oink_linux_audio_capture_start_ex(
     if (cap->target_name[0] && !capture_target_exists_now(cap)) {
         write_error(error, error_cap, "PipeWire capture target unavailable: %s", cap->target_name);
         pthread_cond_destroy(&cap->cv);
+        pthread_mutex_destroy(&cap->callback_mu);
         pthread_mutex_destroy(&cap->mu);
         free(cap);
         return NULL;
@@ -2216,10 +2243,10 @@ OinkCapture *oink_linux_audio_capture_start_ex(
     );
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &fmt);
 
-    /* Omit RT_PROCESS so process + idle timer execute serialized on loop thread. */
     enum pw_stream_flags flags =
         PW_STREAM_FLAG_AUTOCONNECT |
         PW_STREAM_FLAG_MAP_BUFFERS |
+        PW_STREAM_FLAG_RT_PROCESS |
         PW_STREAM_FLAG_DONT_RECONNECT;
     if (pw_stream_connect(cap->stream, PW_DIRECTION_INPUT, PW_ID_ANY, flags, params, 1) < 0) {
         write_error(error, error_cap, "connect PipeWire capture stream failed");
@@ -2263,6 +2290,7 @@ fail:
         pw_thread_loop_destroy(cap->loop);
     }
     pthread_cond_destroy(&cap->cv);
+    pthread_mutex_destroy(&cap->callback_mu);
     pthread_mutex_destroy(&cap->mu);
     free(cap);
     return NULL;
@@ -2340,6 +2368,7 @@ void oink_linux_audio_capture_stop(OinkCapture *cap) {
         cap->loop = NULL;
     }
     pthread_cond_destroy(&cap->cv);
+    pthread_mutex_destroy(&cap->callback_mu);
     pthread_mutex_destroy(&cap->mu);
     free(cap);
 }
