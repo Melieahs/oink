@@ -370,6 +370,7 @@ static void on_node_param(
     }
     if (id == SPA_PARAM_EnumFormat && spa_pod_is_object_type(param, SPA_TYPE_OBJECT_Format)) {
         struct spa_audio_info_raw raw;
+        memset(&raw, 0, sizeof(raw));
         if (spa_format_audio_raw_parse(param, &raw) >= 0 && raw.rate > 0) {
             pthread_mutex_lock(&g_reg.state_mu);
             if (entry->rate == 0) {
@@ -514,6 +515,7 @@ static void on_source_node_param(
     }
     if (id == SPA_PARAM_EnumFormat && spa_pod_is_object_type(param, SPA_TYPE_OBJECT_Format)) {
         struct spa_audio_info_raw raw;
+        memset(&raw, 0, sizeof(raw));
         if (spa_format_audio_raw_parse(param, &raw) >= 0 && raw.rate > 0) {
             pthread_mutex_lock(&g_reg.state_mu);
             if (entry->rate == 0) {
