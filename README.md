@@ -5,13 +5,47 @@
   </picture>
 </p>
 
-# Oink — Oink Is Not only a KVM
+# Oink — Unofficial Linux (Wayland / PipeWire) Fork
+
+> [!IMPORTANT]
+> **Modification Notice (GPL-3.0 Section 7):** This repository (`SimonBright751/oink`, `linux-port` branch) is an **unofficial modified fork** based on the original [**Oink**](https://github.com/oinkvm/oink) project (`v0.3.6`). Original macOS and Windows code is preserved, while Linux (Wayland + PipeWire) support has been added. This fork is neither affiliated with nor endorsed by the original Oink project. Original copyright, [LICENSE](LICENSE), and [LICENSE-ADDITIONAL-TERMS.md](LICENSE-ADDITIONAL-TERMS.md) remain in full effect.
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-Oink, short for "Oink Is Not only a KVM", is modern software that builds a peer-to-peer sharing network across multiple Windows and Mac computers. Use the keyboard, mouse and trackpad of any device to control any nearby device, with the same native feel everywhere; play the audio of several devices through the speakers or headphones connected to one of them; share the clipboard and drag and drop between devices; discover devices on the local network automatically; all traffic is encrypted by default.
+Oink, short for "Oink Is Not only a KVM", is modern software that builds a peer-to-peer sharing network across Windows, macOS, and (in this fork) Linux Wayland computers. Use the keyboard, mouse and trackpad of any device to control any nearby device, with the same native feel everywhere; play the audio of several devices through the speakers or headphones connected to one of them; share the clipboard and drag and drop between devices; discover devices on the local network automatically; all traffic is encrypted by default.
 
-## Install
+## Linux Fork Status (`linux-port`)
+
+Tested on **CachyOS / Arch Linux (KDE Plasma Wayland + PipeWire)**:
+- **Supported on Linux:**
+  - Wayland display enumeration (`wl_output` + `xdg-output`)
+  - Wayland keyboard/mouse capture & injection (`xdg-desktop-portal` InputCapture / RemoteDesktop + `libei`)
+  - Wayland clipboard synchronization (`ext-data-control-v1`, text/RTF/HTML/images)
+  - PipeWire system audio capture, real-time playback, endpoint volume/mute control, and mute recovery
+  - PipeWire microphone capture and virtual microphone loopback (`Oink Microphone`)
+  - Tauri desktop GUI, system tray (`libayatana-appindicator`), system theme tracking, and XDG autostart
+  - UDP DSCP EF QoS and real-time audio thread scheduling
+- **Current Limitations:**
+  - Requires a Wayland compositor supporting `xdg-desktop-portal` (`InputCapture` / `RemoteDesktop`) + `ext-data-control-v1` (e.g. KDE Plasma 6); X11 is not supported.
+  - Cross-screen cursor locator overlay (`oink-locator`) and Linux drag-and-drop file paste (`paste_file`) remain platform stubs.
+  - Original Windows/macOS paths are preserved behind `#[cfg(...)]` gates, but have not been natively rebuilt on Windows/macOS from this fork branch.
+  - Peer compatibility tested directly against upstream Windows `v0.3.6` (note: Windows `VB-Audio Virtual Cable` playback when receiving Linux `Opus5ms` microphone audio may require matching `48000 Hz` formats on both `CABLE Input` and `CABLE Output`).
+
+### Building on Linux
+
+1. Install system dependencies (Arch / CachyOS example):
+   - Rust toolchain (`1.99.0` per `Cargo.toml`) & Node.js / npm
+   - C toolchain (`gcc`/`clang`), `pkg-config`, `cmake`
+   - `pipewire`, `libopus`, `openssl`, `webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator`, `xdg-desktop-portal`
+2. Build frontend assets and Rust release binaries:
+   ```bash
+   npm install
+   npm run -w apps/oink build
+   cargo build --release -p oink-agent -p oink-ui --features custom-protocol
+   ```
+3. Run `./target/release/oink` (it automatically launches `oink --service` in the background and shows the tray/UI).
+
+## Install (Upstream Win/Mac)
 
 Get installers and matching source from [GitHub Releases](https://github.com/oinkvm/oink/releases).
 

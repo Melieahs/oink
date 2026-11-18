@@ -5,13 +5,47 @@
   </picture>
 </p>
 
-# Oink — Oink Is Not only a KVM
+# Oink — 非官方 Linux (Wayland / PipeWire) 移植分支
+
+> [!IMPORTANT]
+> **修改声明（GPL-3.0 第 7 条）：** 本仓库（`SimonBright751/oink` 的 `linux-port` 分支）是基于原项目 [**Oink**](https://github.com/oinkvm/oink)（`v0.3.6`）的**非官方修改与移植版本**。原有 Windows 与 macOS 代码均按条件编译完整保留，在此基础上新增了 Linux（Wayland + PipeWire）平台支持。本分支与原项目 Oink 官方无隶属或背书关系；原作者署名、[LICENSE](LICENSE) 与 [LICENSE-ADDITIONAL-TERMS.md](LICENSE-ADDITIONAL-TERMS.md) 保持不变。
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-Oink 是 Oink Is Not only a KVM 的缩写，是一款在多台 Windows 和 Mac 设备间建立对等共享网络的现代软件。同时使用任何设备的键盘、鼠标、触摸板操控任意邻近设备，保持统一、原生的操作手感；将多台设备的音频通过连接至一台设备的扬声器或耳机播放；支持剪贴板共享和跨设备拖拽；支持局域网设备自动发现；默认加密传输。
+Oink 是 Oink Is Not only a KVM 的缩写，是一款在多台 Windows、Mac 以及（本分支新增支持的）Linux Wayland 设备间建立对等共享网络的现代软件。同时使用任何设备的键盘、鼠标、触摸板操控任意邻近设备，保持统一、原生的操作手感；将多台设备的音频通过连接至一台设备的扬声器或耳机播放；支持剪贴板共享和跨设备拖拽；支持局域网设备自动发现；默认加密传输。
 
-## 安装
+## Linux 移植说明（`linux-port` 分支）
+
+已在 **CachyOS / Arch Linux（KDE Plasma Wayland + PipeWire）** 上编译并实测运行：
+- **Linux 已支持功能：**
+  - Wayland 显示器拓扑枚举（`wl_output` + `xdg-output`）
+  - Wayland 键鼠捕获与注入（`xdg-desktop-portal` `InputCapture` / `RemoteDesktop` + `libei`，含游戏模式相对位移）
+  - Wayland 剪贴板同步（`ext-data-control-v1`，文本 / RTF / HTML / 图片）
+  - PipeWire 系统音频采集、实时低延迟播放、输出设备音量/静音控制及异常退出恢复
+  - PipeWire 麦克风分享与虚拟麦克风环回设备（`Oink Microphone`）
+  - Tauri 桌面 GUI、系统托盘（`libayatana-appindicator`）、深浅主题跟随与 XDG 开机自启
+  - UDP DSCP EF 服务质量标记与实时音频线程调度
+- **当前限制：**
+  - 仅支持具备 `xdg-desktop-portal`（`InputCapture` / `RemoteDesktop`）和 `ext-data-control-v1` 协议的 Wayland 合成器（如 KDE Plasma 6）；暂不支持 X11。
+  - 跨屏定位浮层（`oink-locator`）与 Linux 跨屏文件拖拽落地（`paste_file`）目前仍为占位实现（stub）。
+  - Windows 与 macOS 代码已通过 `#[cfg(...)]` 保留，但本分支未在 Win/Mac 本机重新跑过构建验证。
+  - 已与上游 Windows `v0.3.6` 实测组网互通（注：Windows 端若用 `VB-Audio Virtual Cable` 接收 Linux `Opus5ms` 麦克风，请确保 `CABLE Input` 播放与 `CABLE Output` 录制两端的默认采样率均为 `48000 Hz`）。
+
+### Linux 从源码编译与运行
+
+1. 准备系统依赖（以 Arch / CachyOS 为例）：
+   - Rust 工具链（`Cargo.toml` 指定 `1.99.0`）与 Node.js / npm
+   - C 编译工具链（`gcc`/`clang`）、`pkg-config`、`cmake`
+   - `pipewire`、`libopus`、`openssl`、`webkit2gtk-4.1`、`gtk3`、`libayatana-appindicator`、`xdg-desktop-portal`
+2. 构建前端静态资源与 Release 二进制：
+   ```bash
+   npm install
+   npm run -w apps/oink build
+   cargo build --release -p oink-agent -p oink-ui --features custom-protocol
+   ```
+3. 运行 `./target/release/oink`（程序会自动在后台拉起 `oink --service` 并显示主界面与系统托盘）。
+
+## 安装（原版 Win/Mac）
 
 从 [GitHub Releases](https://github.com/oinkvm/oink/releases) 下载安装包和对应的源码。
 
