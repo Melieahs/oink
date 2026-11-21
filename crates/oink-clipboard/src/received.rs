@@ -114,6 +114,8 @@ pub struct Usage {
 static SETTING: AtomicU8 = AtomicU8::new(0);
 pub fn configure(value: Cleanup) {
     SETTING.store(value.days() as u8, Ordering::Release);
+    #[cfg(target_os = "linux")]
+    crate::linux::received::notify_cleanup();
 }
 pub fn setting() -> Cleanup {
     match SETTING.load(Ordering::Acquire) {
@@ -229,7 +231,7 @@ pub(crate) fn allocate_batch_with(
 }
 /// Formatting is delegated to the OS local calendar; no dependency on a global TZ mutation.
 pub fn local_stamp() -> String {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         let millis = now();
         let seconds = (millis / 1000) as libc::time_t;
@@ -272,11 +274,15 @@ pub fn usage() -> io::Result<Usage> {
     {
         crate::file_provider::received_usage(false)
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::received::usage()
+    }
     #[cfg(windows)]
     {
         crate::windows::cloud::received_usage()
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -286,11 +292,15 @@ pub fn open() -> io::Result<()> {
     {
         crate::file_provider::open_received()
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::received::open()
+    }
     #[cfg(windows)]
     {
         crate::windows::cloud::open_received()
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -332,7 +342,8 @@ fn normalized_name(value: &str) -> String {
 
 /// Apply only negotiated x bits to an already-open regular receiver file.
 /// Callers create the file or open with O_NOFOLLOW; no source mode is restored.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn apply_exec_bits(file: &std::fs::File, bits: Option<u16>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let Some(bits) = bits else { return Ok(()) };

@@ -1,5 +1,6 @@
 //! Headless Wayland clipboard client using `ext_data_control_manager_v1`.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -15,7 +16,7 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_source_v1,
 };
 
-use super::formats::{OWN_MIME_PREFIX, WaylandPayload};
+use super::formats::{MimeProvider, OWN_MIME_PREFIX, WaylandPayload};
 use crate::content::ReaderGuard;
 use crate::{ChangeHandler, ClipboardError};
 
@@ -239,7 +240,8 @@ impl WaylandClient {
 
 struct OwnSource {
     source: ext_data_control_source_v1::ExtDataControlSourceV1,
-    payloads: HashMap<String, Arc<Vec<u8>>>,
+    payloads: HashMap<String, MimeProvider>,
+    _lease: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 struct LoopState {
@@ -313,12 +315,12 @@ impl LoopState {
                 let own_mime = format!("{OWN_MIME_PREFIX}{seq}");
                 let mut payloads = HashMap::with_capacity(payload.mimes.len() + 1);
                 let source = manager.create_data_source(&self.qh, seq);
-                for (mime, bytes) in payload.mimes {
+                for (mime, provider) in payload.mimes {
                     source.offer(mime.clone());
-                    payloads.insert(mime, Arc::new(bytes));
+                    payloads.insert(mime, provider);
                 }
                 source.offer(own_mime.clone());
-                payloads.insert(own_mime, Arc::new(Vec::new()));
+                payloads.insert(own_mime, MimeProvider::Static(Arc::new(Vec::new())));
 
                 if let Some(prev) = self.current_offer.take() {
                     prev.destroy();
@@ -336,6 +338,7 @@ impl LoopState {
                     OwnSource {
                         source: source.clone(),
                         payloads,
+                        _lease: payload.lease,
                     },
                 );
 
@@ -513,16 +516,18 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for LoopSt
                     let _ = state.notify_tx.send(());
                 }
             }
-            ext_data_control_device_v1::Event::PrimarySelection { id } => {
-                if let Some(offer) = id {
-                    state.pending_offers.remove(&offer.id());
-                    offer.destroy();
-                }
+            ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                state.pending_offers.remove(&offer.id());
+                offer.destroy();
             }
+            ext_data_control_device_v1::Event::PrimarySelection { id: None } => {}
             ext_data_control_device_v1::Event::Finished => {
                 tracing::warn!("Wayland ext_data_control_device_v1 finished");
                 if let Some(prev) = state.current_offer.take() {
                     prev.destroy();
+                }
+                for (_, own) in state.own_sources.drain() {
+                    own.source.destroy();
                 }
             }
             _ => {}
@@ -566,9 +571,9 @@ impl Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, u64> for LoopS
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
                 if let Some(own) = state.own_sources.get(seq)
-                    && let Some(bytes) = own.payloads.get(&mime_type)
+                    && let Some(provider) = own.payloads.get(&mime_type)
                 {
-                    write_fd_detached(fd, Arc::clone(bytes));
+                    send_fd_detached(fd, provider.clone());
                 }
             }
             ext_data_control_source_v1::Event::Cancelled => {
@@ -674,10 +679,145 @@ fn read_fd_bounded(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> io::Resu
     }
 }
 
-fn write_fd_detached(fd: OwnedFd, bytes: Arc<Vec<u8>>) {
-    let _ = std::thread::Builder::new().name("oink-clip-send".into()).spawn(move || {
-        let mut file = std::fs::File::from(fd);
-        let _ = file.write_all(&bytes);
-        let _ = file.flush();
-    });
+fn write_all_to_fd(fd: OwnedFd, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::File::from(fd);
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match file.write(&bytes[offset..]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd: file.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: pfd points to a valid single pollfd on the stack.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+                if rc == 0 {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if pfd.revents & libc::POLLERR != 0 {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let _ = file.flush();
+    Ok(())
+}
+
+fn send_fd_detached(fd: OwnedFd, provider: MimeProvider) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("oink-clip-send".into())
+        .spawn(move || {
+            let result = match provider {
+                MimeProvider::Static(bytes) => write_all_to_fd(fd, &bytes),
+                MimeProvider::Lazy(cb) => match cb() {
+                    Ok(bytes) => write_all_to_fd(fd, &bytes),
+                    Err(err) => {
+                        drop(fd);
+                        Err(err)
+                    }
+                },
+            };
+            if let Err(err) = result {
+                tracing::debug!(error = %err, "wayland clipboard send finished with error");
+            }
+        })
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn lazy_provider_writes_to_pipe_asynchronously_without_blocking_caller() {
+        let (read_fd, write_fd) = make_pipe().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let started_cb = Arc::clone(&started);
+        let payload = b"file:///tmp/lazy%20file.txt\r\n".to_vec();
+        let expected = payload.clone();
+
+        let provider = MimeProvider::Lazy(Arc::new(move || {
+            started_cb.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(payload.clone())
+        }));
+
+        let handle = send_fd_detached(write_fd, provider).expect("spawn oink-clip-send");
+        // Caller returns immediately before lazy callback finishes sleeping.
+        let mut reader = std::fs::File::from(read_fd);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        handle.join().unwrap();
+
+        assert!(started.load(Ordering::Acquire));
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn static_and_failing_lazy_providers_close_pipe_cleanly() {
+        let (read_fd, write_fd) = make_pipe().unwrap();
+        let handle = send_fd_detached(write_fd, MimeProvider::Static(Arc::new(b"static-bytes".to_vec())))
+            .expect("spawn oink-clip-send");
+        let mut out = Vec::new();
+        std::fs::File::from(read_fd).read_to_end(&mut out).unwrap();
+        handle.join().unwrap();
+        assert_eq!(out, b"static-bytes");
+
+        let (read_fd, write_fd) = make_pipe().unwrap();
+        let failing = MimeProvider::Lazy(Arc::new(|| Err(io::Error::from(io::ErrorKind::NotFound))));
+        let handle = send_fd_detached(write_fd, failing).expect("spawn oink-clip-send");
+        let mut out = Vec::new();
+        std::fs::File::from(read_fd).read_to_end(&mut out).unwrap();
+        handle.join().unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn lazy_provider_handles_epipe_without_panicking() {
+        let (read_fd, write_fd) = make_pipe().unwrap();
+        // Drop reader immediately so any write fails with EPIPE.
+        drop(read_fd);
+
+        let big_payload = vec![b'x'; 256 * 1024];
+        let provider = MimeProvider::Lazy(Arc::new(move || Ok(big_payload.clone())));
+        let handle = send_fd_detached(write_fd, provider).expect("spawn oink-clip-send");
+        // Detached thread must exit cleanly without panicking.
+        handle.join().expect("send thread must not panic on EPIPE");
+
+        // Also verify direct write_all_to_fd returns BrokenPipe on closed pipe.
+        let (read_fd, write_fd) = make_pipe().unwrap();
+        drop(read_fd);
+        let err = write_all_to_fd(write_fd, b"hello").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn lease_drop_tracking_matches_any_arc_semantics() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let lease: Option<Arc<dyn Any + Send + Sync>> = Some(Arc::new(DropCounter(Arc::clone(&drops))));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(lease);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 }

@@ -1,7 +1,12 @@
 //! MIME normalization, inventory construction, and payload translation for Linux Wayland.
 
+use std::any::Any;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::{self, Cursor};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use oink_foundation::clipboard::{ClipData, ClipPlatform, Sensitivity};
 use oink_foundation::content::OfferId;
@@ -21,6 +26,7 @@ pub(super) const MIME_RTF: &str = "application/rtf";
 pub(super) const MIME_TEXT_RTF: &str = "text/rtf";
 pub(super) const MIME_PNG: &str = "image/png";
 pub(super) const MIME_URI_LIST: &str = "text/uri-list";
+pub(super) const MIME_GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
 pub(super) const MIME_KDE_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 pub(super) const OWN_MIME_PREFIX: &str = "application/x-oink-own:";
 
@@ -374,10 +380,222 @@ fn is_concealed_marker(platform: ClipPlatform, name: &str, bytes: &[u8]) -> bool
         .any(|item| matches!(item, ClipData::Custom { name, .. } if name == crate::formats::MAC_MARKERS[0] || name == crate::formats::MAC_MARKERS[1]))
 }
 
+#[allow(dead_code)]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn percent_decode_path(raw: &[u8]) -> Option<PathBuf> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'?' || b == b'#' {
+            break;
+        }
+        if b == b'%' {
+            if i + 2 >= raw.len() {
+                return None;
+            }
+            let hi = hex_val(raw[i + 1])?;
+            let lo = hex_val(raw[i + 2])?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return None;
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b == 0 {
+                return None;
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    if !out.starts_with(b"/") {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(out)))
+}
+
+#[allow(dead_code)]
+fn parse_file_uri(line: &[u8]) -> Option<PathBuf> {
+    if line.contains(&0) {
+        return None;
+    }
+    if line.len() < 7 || !line[..7].eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    let rest = &line[7..];
+    let path_bytes = if rest.starts_with(b"/") {
+        rest
+    } else if rest.len() >= 10 && rest[..9].eq_ignore_ascii_case(b"localhost") && rest[9] == b'/' {
+        &rest[9..]
+    } else {
+        return None;
+    };
+    percent_decode_path(path_bytes)
+}
+
+/// Parse an RFC 2483 `text/uri-list` payload into local absolute file paths,
+/// preserving first-seen order and deduplicating.
+#[allow(dead_code)]
+pub(super) fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        if let Some(path) = parse_file_uri(line)
+            && seen.insert(path.clone())
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Parse an `x-special/gnome-copied-files` payload (`copy`/`cut` header followed
+/// by `file://` URIs), always returning read-only copy paths.
+#[allow(dead_code)]
+pub(super) fn parse_gnome_copied_files(bytes: &[u8]) -> Vec<PathBuf> {
+    let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    let header = bytes[..nl].trim_ascii();
+    if header != b"copy" && header != b"cut" {
+        return Vec::new();
+    }
+    parse_uri_list(&bytes[nl + 1..])
+}
+
+#[allow(dead_code)]
+fn encode_file_uri(path: &Path) -> Option<Vec<u8>> {
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.starts_with(b"/") || bytes.contains(&0) {
+        return None;
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(7 + bytes.len());
+    out.extend_from_slice(b"file://");
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(HEX[(b >> 4) as usize]);
+            out.push(HEX[(b & 0x0F) as usize]);
+        }
+    }
+    Some(out)
+}
+
+/// Encode absolute local paths as an RFC 2483 `text/uri-list` (`\r\n`-terminated).
+#[allow(dead_code)]
+pub(super) fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in paths {
+        if let Some(uri) = encode_file_uri(path) {
+            out.extend_from_slice(&uri);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out
+}
+
+/// Encode absolute local paths as `x-special/gnome-copied-files` (`copy\n` + `\n`-separated URIs).
+#[allow(dead_code)]
+pub(super) fn encode_gnome_copied_files(paths: &[PathBuf]) -> Vec<u8> {
+    let uris: Vec<Vec<u8>> = paths.iter().filter_map(|p| encode_file_uri(p)).collect();
+    if uris.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::from(&b"copy\n"[..]);
+    for (idx, uri) in uris.iter().enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(uri);
+    }
+    out
+}
+
+/// Return true when `text` consists exclusively of paths or `file://` URIs matching `paths`.
+#[allow(dead_code)]
+pub(super) fn text_matches_copied_paths(text: &str, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let expected: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let mut matched: HashSet<PathBuf> = HashSet::new();
+    let mut line_count = 0usize;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        line_count += 1;
+        let candidate = if line.len() >= 7 && line[..7].eq_ignore_ascii_case("file://") {
+            match parse_file_uri(line.as_bytes()) {
+                Some(path) => path,
+                None => return false,
+            }
+        } else {
+            let path = PathBuf::from(line);
+            if !path.is_absolute() {
+                return false;
+            }
+            path
+        };
+        if !expected.contains(candidate.as_path()) {
+            return false;
+        }
+        matched.insert(candidate);
+    }
+    line_count > 0 && matched.len() == expected.len()
+}
+
+/// Payload source for an offered Wayland MIME type.
+#[derive(Clone)]
+pub(super) enum MimeProvider {
+    Static(Arc<Vec<u8>>),
+    Lazy(Arc<dyn Fn() -> io::Result<Vec<u8>> + Send + Sync>),
+}
+
+impl std::fmt::Debug for MimeProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(bytes) => f.debug_tuple("Static").field(&bytes.len()).finish(),
+            Self::Lazy(_) => f.write_str("Lazy(..)"),
+        }
+    }
+}
+
 /// Prepared Wayland selection MIME payloads ready to publish under `guard`.
 pub(super) struct WaylandPayload {
-    pub mimes: Vec<(String, Vec<u8>)>,
+    pub mimes: Vec<(String, MimeProvider)>,
+    pub lease: Option<Arc<dyn Any + Send + Sync>>,
 }
+
+impl std::fmt::Debug for WaylandPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaylandPayload")
+            .field("mimes", &self.mimes)
+            .field("has_lease", &self.lease.is_some())
+            .finish()
+    }
+}
+
+pub(super) type LazyFilePayloadFn = Arc<dyn Fn(&str) -> io::Result<Vec<u8>> + Send + Sync>;
 
 fn map_open_error(error: &io::Error) -> ClipboardError {
     match content::reason(error) {
@@ -408,14 +626,33 @@ fn is_text_preferred(rep: &Representation) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn prepare_native_payload(
     spec: &NativeSpec,
     target: ClipPlatform,
     current: &content::ReaderGuard,
 ) -> Result<WaylandPayload, ClipboardError> {
-    if !spec.files.is_empty() {
+    prepare_native_payload_with_files(spec, target, current, None)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn prepare_native_payload_with_files(
+    spec: &NativeSpec,
+    target: ClipPlatform,
+    current: &content::ReaderGuard,
+    lazy_files: Option<(LazyFilePayloadFn, bool, Option<Arc<dyn Any + Send + Sync>>)>,
+) -> Result<WaylandPayload, ClipboardError> {
+    if !spec.files.is_empty() && lazy_files.is_none() {
         return Err(ClipboardError::FileProviderUnavailable);
     }
+    let (file_resolver, conceal_lazy, lease) = if !spec.files.is_empty() {
+        match lazy_files {
+            Some((resolver, conceal, lease)) => (Some(resolver), conceal, lease),
+            None => (None, false, None),
+        }
+    } else {
+        (None, false, None)
+    };
     let foreign = spec.inventory.platform != target;
 
     let mut text_candidates = Vec::new();
@@ -493,7 +730,7 @@ pub(super) fn prepare_native_payload(
         Ok(None)
     };
 
-    let mut concealed = matches!(spec.sensitivity, Sensitivity::Concealed | Sensitivity::Transient);
+    let mut concealed = matches!(spec.sensitivity, Sensitivity::Concealed | Sensitivity::Transient) || conceal_lazy;
     for &rep in &privacy_candidates {
         current().map_err(|_| ClipboardError::Busy)?;
         if let Ok(mut reader) = spec.contents.open(rep.id)
@@ -518,34 +755,50 @@ pub(super) fn prepare_native_payload(
         }
     }
 
-    let mut mimes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut mimes: Vec<(String, MimeProvider)> = Vec::new();
     let mut has_text = false;
 
+    if let Some(resolver) = file_resolver {
+        let uri_resolver = Arc::clone(&resolver);
+        mimes.push((
+            MIME_URI_LIST.into(),
+            MimeProvider::Lazy(Arc::new(move || uri_resolver(MIME_URI_LIST))),
+        ));
+        let gnome_resolver = Arc::clone(&resolver);
+        mimes.push((
+            MIME_GNOME_COPIED_FILES.into(),
+            MimeProvider::Lazy(Arc::new(move || gnome_resolver(MIME_GNOME_COPIED_FILES))),
+        ));
+    }
+
     if let Some((ClipData::Text(text), _)) = read_decoded(&text_candidates)? {
-        let bytes = text.into_bytes();
-        mimes.push((MIME_TEXT_UTF8.into(), bytes.clone()));
-        mimes.push((MIME_TEXT.into(), bytes.clone()));
-        mimes.push((MIME_UTF8_STRING.into(), bytes));
+        let bytes = Arc::new(text.into_bytes());
+        mimes.push((MIME_TEXT_UTF8.into(), MimeProvider::Static(Arc::clone(&bytes))));
+        mimes.push((MIME_TEXT.into(), MimeProvider::Static(Arc::clone(&bytes))));
+        mimes.push((MIME_UTF8_STRING.into(), MimeProvider::Static(bytes)));
         has_text = true;
     }
     if let Some((ClipData::Html(html), _)) = read_decoded(&html_candidates)? {
-        mimes.push((MIME_HTML.into(), html.into_bytes()));
+        mimes.push((MIME_HTML.into(), MimeProvider::Static(Arc::new(html.into_bytes()))));
     }
     if let Some((ClipData::Rtf(rtf), _)) = read_decoded(&rtf_candidates)? {
-        mimes.push((MIME_RTF.into(), rtf.clone()));
-        mimes.push((MIME_TEXT_RTF.into(), rtf));
+        let bytes = Arc::new(rtf);
+        mimes.push((MIME_RTF.into(), MimeProvider::Static(Arc::clone(&bytes))));
+        mimes.push((MIME_TEXT_RTF.into(), MimeProvider::Static(bytes)));
     }
     if let Some((ClipData::Png(png), _)) = read_decoded(&png_candidates)? {
-        mimes.push((MIME_PNG.into(), png));
+        mimes.push((MIME_PNG.into(), MimeProvider::Static(Arc::new(png))));
     }
     if let Some((_, Some(link))) = read_decoded(&url_candidates)? {
-        let uri_list = format!("{}\r\n", link.url).into_bytes();
-        mimes.push((MIME_URI_LIST.into(), uri_list));
+        if !has_mime(&mimes, MIME_URI_LIST) {
+            let uri_list = Arc::new(format!("{}\r\n", link.url).into_bytes());
+            mimes.push((MIME_URI_LIST.into(), MimeProvider::Static(uri_list)));
+        }
         if !has_text {
-            let bytes = link.url.into_bytes();
-            mimes.push((MIME_TEXT_UTF8.into(), bytes.clone()));
-            mimes.push((MIME_TEXT.into(), bytes.clone()));
-            mimes.push((MIME_UTF8_STRING.into(), bytes));
+            let bytes = Arc::new(link.url.into_bytes());
+            mimes.push((MIME_TEXT_UTF8.into(), MimeProvider::Static(Arc::clone(&bytes))));
+            mimes.push((MIME_TEXT.into(), MimeProvider::Static(Arc::clone(&bytes))));
+            mimes.push((MIME_UTF8_STRING.into(), MimeProvider::Static(bytes)));
         }
     }
 
@@ -554,39 +807,40 @@ pub(super) fn prepare_native_payload(
     }
 
     if concealed {
-        mimes.push((MIME_KDE_PASSWORD_HINT.into(), b"secret".to_vec()));
+        mimes.push((MIME_KDE_PASSWORD_HINT.into(), MimeProvider::Static(Arc::new(b"secret".to_vec()))));
     }
     if let Some(marker) = crate::dedupe::marker(spec.inventory.id) {
-        mimes.push((crate::dedupe::MARKER_LINUX.into(), marker));
+        mimes.push((crate::dedupe::MARKER_LINUX.into(), MimeProvider::Static(Arc::new(marker))));
     }
 
-    Ok(WaylandPayload { mimes })
+    Ok(WaylandPayload { mimes, lease })
 }
 
-fn has_mime(mimes: &[(String, Vec<u8>)], name: &str) -> bool {
+fn has_mime(mimes: &[(String, MimeProvider)], name: &str) -> bool {
     mimes.iter().any(|(m, _)| m == name)
 }
 
 pub(super) fn prepare_plain_payload(items: &[ClipData], sensitivity: Sensitivity) -> Result<WaylandPayload, ClipboardError> {
-    let mut mimes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut mimes: Vec<(String, MimeProvider)> = Vec::new();
 
     for item in items {
         match item {
             ClipData::Text(text) if !has_mime(&mimes, MIME_TEXT_UTF8) => {
-                let bytes = text.as_bytes().to_vec();
-                mimes.push((MIME_TEXT_UTF8.into(), bytes.clone()));
-                mimes.push((MIME_TEXT.into(), bytes.clone()));
-                mimes.push((MIME_UTF8_STRING.into(), bytes));
+                let bytes = Arc::new(text.as_bytes().to_vec());
+                mimes.push((MIME_TEXT_UTF8.into(), MimeProvider::Static(Arc::clone(&bytes))));
+                mimes.push((MIME_TEXT.into(), MimeProvider::Static(Arc::clone(&bytes))));
+                mimes.push((MIME_UTF8_STRING.into(), MimeProvider::Static(bytes)));
             }
             ClipData::Html(html) if !has_mime(&mimes, MIME_HTML) => {
-                mimes.push((MIME_HTML.into(), html.as_bytes().to_vec()));
+                mimes.push((MIME_HTML.into(), MimeProvider::Static(Arc::new(html.as_bytes().to_vec()))));
             }
             ClipData::Rtf(rtf) if !has_mime(&mimes, MIME_RTF) => {
-                mimes.push((MIME_RTF.into(), rtf.clone()));
-                mimes.push((MIME_TEXT_RTF.into(), rtf.clone()));
+                let bytes = Arc::new(rtf.clone());
+                mimes.push((MIME_RTF.into(), MimeProvider::Static(Arc::clone(&bytes))));
+                mimes.push((MIME_TEXT_RTF.into(), MimeProvider::Static(bytes)));
             }
             ClipData::Png(png) if !has_mime(&mimes, MIME_PNG) => {
-                mimes.push((MIME_PNG.into(), png.clone()));
+                mimes.push((MIME_PNG.into(), MimeProvider::Static(Arc::new(png.clone()))));
             }
             _ => {}
         }
@@ -599,9 +853,9 @@ pub(super) fn prepare_plain_payload(items: &[ClipData], sensitivity: Sensitivity
     if matches!(sensitivity, Sensitivity::Concealed | Sensitivity::Transient)
         && !has_mime(&mimes, MIME_KDE_PASSWORD_HINT)
     {
-        mimes.push((MIME_KDE_PASSWORD_HINT.into(), b"secret".to_vec()));
+        mimes.push((MIME_KDE_PASSWORD_HINT.into(), MimeProvider::Static(Arc::new(b"secret".to_vec()))));
     }
-    Ok(WaylandPayload { mimes })
+    Ok(WaylandPayload { mimes, lease: None })
 }
 
 #[cfg(test)]
@@ -817,13 +1071,272 @@ mod tests {
         };
         let guard: content::ReaderGuard = Arc::new(|| Ok(()));
         let payload = prepare_native_payload(&spec, ClipPlatform::Mac, &guard).unwrap();
-        let map: std::collections::HashMap<_, _> = payload.mimes.into_iter().collect();
-        assert_eq!(map.get(MIME_URI_LIST).map(Vec::as_slice), Some(b"https://example.org/hello\r\n".as_slice()));
-        assert_eq!(map.get(MIME_TEXT_UTF8).map(Vec::as_slice), Some(b"https://example.org/hello".as_slice()));
-        assert_eq!(map.get(MIME_KDE_PASSWORD_HINT).map(Vec::as_slice), Some(b"secret".as_slice()));
+        let static_bytes = |name: &str| -> Option<Vec<u8>> {
+            payload.mimes.iter().find_map(|(mime, provider)| {
+                if mime == name
+                    && let MimeProvider::Static(bytes) = provider
+                {
+                    Some(bytes.as_ref().clone())
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(static_bytes(MIME_URI_LIST).as_deref(), Some(b"https://example.org/hello\r\n".as_slice()));
+        assert_eq!(static_bytes(MIME_TEXT_UTF8).as_deref(), Some(b"https://example.org/hello".as_slice()));
+        assert_eq!(static_bytes(MIME_KDE_PASSWORD_HINT).as_deref(), Some(b"secret".as_slice()));
         assert_eq!(
-            map.get(crate::dedupe::MARKER_LINUX).and_then(|b| crate::dedupe::parse_marker(b)),
+            static_bytes(crate::dedupe::MARKER_LINUX).and_then(|b| crate::dedupe::parse_marker(&b)),
             Some(id)
         );
+    }
+
+    #[test]
+    fn uri_list_and_gnome_copied_files_round_trip_and_validation() {
+        let paths = vec![
+            PathBuf::from("/tmp/hello world.txt"),
+            PathBuf::from("/home/user/测试 目录/中文文件.md"),
+            PathBuf::from("/tmp/literal%20name#frag?query=1.txt"),
+        ];
+
+        let encoded_uri_list = encode_uri_list(&paths);
+        assert!(encoded_uri_list.ends_with(b"\r\n"));
+        assert_eq!(parse_uri_list(&encoded_uri_list), paths);
+
+        let encoded_gnome = encode_gnome_copied_files(&paths);
+        assert!(encoded_gnome.starts_with(b"copy\n"));
+        assert_eq!(parse_gnome_copied_files(&encoded_gnome), paths);
+
+        // `cut` header is treated with read-only copy semantics and preserves order + deduplication.
+        let mut cut_payload = b"cut\r\n# comment\r\n\r\n".to_vec();
+        cut_payload.extend_from_slice(&encoded_uri_list);
+        cut_payload.extend_from_slice(b"file://localhost/tmp/hello%20world.txt\r\n");
+        assert_eq!(parse_gnome_copied_files(&cut_payload), paths);
+
+        // Reject invalid schemes, non-localhost hosts, relative paths, NULs, and invalid percent escapes.
+        let mixed = concat!(
+            "# leading comment\r\n",
+            "\r\n",
+            "http://example.com/ignored.txt\r\n",
+            "https://example.com/ignored.txt\r\n",
+            "relative/path.txt\r\n",
+            "file://relative\r\n",
+            "file://remotehost/tmp/remote.txt\r\n",
+            "file:///tmp/bad%00nul.txt\r\n",
+            "file:///tmp/bad\0raw.txt\r\n",
+            "file:///tmp/bad%2\r\n",
+            "file:///tmp/bad%ZZ.txt\r\n",
+            "file://localhost/tmp/valid%20one.txt\r\n",
+            "file:///tmp/valid%20one.txt\r\n",
+            "file:///tmp/second%23two%3F3.txt\n",
+        );
+        assert_eq!(
+            parse_uri_list(mixed.as_bytes()),
+            vec![
+                PathBuf::from("/tmp/valid one.txt"),
+                PathBuf::from("/tmp/second#two?3.txt"),
+            ]
+        );
+
+        // Raw non-UTF8 Unix path bytes round-trip safely.
+        let raw_unix = PathBuf::from(OsString::from_vec(b"/tmp/raw-\xFF\xFE.bin".to_vec()));
+        let raw_encoded = encode_uri_list(std::slice::from_ref(&raw_unix));
+        assert_eq!(parse_uri_list(&raw_encoded), vec![raw_unix]);
+
+        // Empty and invalid headers for gnome-copied-files.
+        assert!(encode_uri_list(&[]).is_empty());
+        assert!(encode_gnome_copied_files(&[]).is_empty());
+        assert!(parse_gnome_copied_files(b"move\nfile:///tmp/a.txt").is_empty());
+        assert!(parse_gnome_copied_files(b"copy").is_empty());
+    }
+
+    #[test]
+    fn text_matches_copied_paths_detects_redundant_file_manager_text() {
+        let paths = vec![
+            PathBuf::from("/tmp/my file.txt"),
+            PathBuf::from("/home/user/测试.png"),
+        ];
+
+        assert!(text_matches_copied_paths(
+            "file:///tmp/my%20file.txt\r\nfile:///home/user/%E6%B5%8B%E8%AF%95.png\r\n",
+            &paths
+        ));
+        assert!(text_matches_copied_paths(
+            "/tmp/my file.txt\n/home/user/测试.png\n",
+            &paths
+        ));
+        assert!(text_matches_copied_paths(
+            "file://localhost/tmp/my%20file.txt\n/home/user/测试.png",
+            &paths
+        ));
+
+        // Negative cases.
+        assert!(!text_matches_copied_paths("", &paths));
+        assert!(!text_matches_copied_paths("/tmp/my file.txt", &[]));
+        assert!(!text_matches_copied_paths("/tmp/my file.txt", &paths));
+        assert!(!text_matches_copied_paths(
+            "/tmp/my file.txt\n/home/user/测试.png\nextra text",
+            &paths
+        ));
+        assert!(!text_matches_copied_paths(
+            "relative/my file.txt\n/home/user/测试.png",
+            &paths
+        ));
+        assert!(!text_matches_copied_paths(
+            "https://example.com/a\n/home/user/测试.png",
+            &paths
+        ));
+    }
+
+    #[test]
+    fn prepare_native_payload_with_files_registers_lazy_file_mimes_companions_and_lease() {
+        use oink_foundation::clipboard::FileEntry;
+        use oink_foundation::content::{FileNode, NodeId, NodeKind};
+
+        let id = sample_offer_id();
+        let inv = Inventory {
+            id,
+            platform: ClipPlatform::Mac,
+            roots: vec![FileNode {
+                id: NodeId(1),
+                parent: None,
+                name: "hello.txt".into(),
+                kind: NodeKind::File,
+                size: ContentSize::Known(5),
+                version: 1,
+                modified_ms: None,
+                exec_bits: None,
+            }],
+            items: vec![
+                ContentItem {
+                    id: ItemId(0),
+                    file: Some(NodeId(1)),
+                    virtual_files: false,
+                    representations: vec![Representation {
+                        id: RepresentationId(1),
+                        format: NativeFormat::Mac("public.file-url".into()),
+                        medium: Medium::File,
+                        aspect: 1,
+                        index: -1,
+                        standard: None,
+                        data: RepresentationData::File(NodeId(1)),
+                    }],
+                },
+                ContentItem {
+                    id: ItemId(1),
+                    file: None,
+                    virtual_files: false,
+                    representations: vec![Representation {
+                        id: RepresentationId(2),
+                        format: NativeFormat::Mac("public.utf8-plain-text".into()),
+                        medium: Medium::Bytes,
+                        aspect: 1,
+                        index: -1,
+                        standard: Some(StandardFormat::Text),
+                        data: RepresentationData::Inline(b"companion note".to_vec()),
+                    }],
+                },
+            ],
+        };
+
+        struct CompanionStub(Inventory);
+        impl Provider for CompanionStub {
+            fn inventory(&self) -> Inventory {
+                self.0.clone()
+            }
+            fn open(&self, id: RepresentationId) -> io::Result<crate::FileReader> {
+                if id == RepresentationId(2) {
+                    Ok(Box::new(Cursor::new(b"companion note".to_vec())))
+                } else {
+                    Err(content::unavailable(Unavailable::NoSuchItem))
+                }
+            }
+            fn translator(&self) -> Arc<dyn Translator> {
+                Arc::new(LinuxTranslator)
+            }
+        }
+
+        let spec = NativeSpec {
+            inventory: inv.clone(),
+            contents: Arc::new(CompanionStub(inv)),
+            files: vec![FileEntry {
+                path: "hello.txt".into(),
+                is_dir: false,
+                size: 5,
+                modified_ms: None,
+                local_path: None,
+            }],
+            file_contents: None,
+            sensitivity: Sensitivity::Normal,
+        };
+        let guard: content::ReaderGuard = Arc::new(|| Ok(()));
+
+        // Without lazy file providers, files are rejected.
+        assert!(matches!(
+            prepare_native_payload(&spec, ClipPlatform::Windows, &guard),
+            Err(ClipboardError::FileProviderUnavailable)
+        ));
+
+        let lease_token: Arc<dyn Any + Send + Sync> = Arc::new(String::from("lease-holder"));
+        let resolver: LazyFilePayloadFn = Arc::new(|mime| match mime {
+            MIME_URI_LIST => Ok(b"file:///tmp/hello.txt\r\n".to_vec()),
+            MIME_GNOME_COPIED_FILES => Ok(b"copy\nfile:///tmp/hello.txt".to_vec()),
+            _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+        });
+
+        let payload = prepare_native_payload_with_files(
+            &spec,
+            ClipPlatform::Windows,
+            &guard,
+            Some((Arc::clone(&resolver), true, Some(Arc::clone(&lease_token)))),
+        )
+        .unwrap();
+
+        assert!(payload.lease.is_some());
+        let lease_ref = payload.lease.as_ref().unwrap();
+        assert_eq!(
+            lease_ref.downcast_ref::<String>().map(String::as_str),
+            Some("lease-holder")
+        );
+
+        let uri_lazy = payload.mimes.iter().find(|(m, _)| m == MIME_URI_LIST).unwrap();
+        assert!(matches!(&uri_lazy.1, MimeProvider::Lazy(cb) if cb().unwrap() == b"file:///tmp/hello.txt\r\n"));
+
+        let gnome_lazy = payload
+            .mimes
+            .iter()
+            .find(|(m, _)| m == MIME_GNOME_COPIED_FILES)
+            .unwrap();
+        assert!(matches!(&gnome_lazy.1, MimeProvider::Lazy(cb) if cb().unwrap() == b"copy\nfile:///tmp/hello.txt"));
+
+        let text_static = payload.mimes.iter().find(|(m, _)| m == MIME_TEXT_UTF8).unwrap();
+        assert!(matches!(&text_static.1, MimeProvider::Static(b) if b.as_slice() == b"companion note"));
+
+        let hint_static = payload
+            .mimes
+            .iter()
+            .find(|(m, _)| m == MIME_KDE_PASSWORD_HINT)
+            .unwrap();
+        assert!(matches!(&hint_static.1, MimeProvider::Static(b) if b.as_slice() == b"secret"));
+
+        let marker_static = payload
+            .mimes
+            .iter()
+            .find(|(m, _)| m == crate::dedupe::MARKER_LINUX)
+            .unwrap();
+        assert!(matches!(
+            &marker_static.1,
+            MimeProvider::Static(b) if crate::dedupe::parse_marker(b) == Some(id)
+        ));
+
+        // When conceal_lazy is false and sensitivity is Normal, password hint is omitted.
+        let unconcealed = prepare_native_payload_with_files(
+            &spec,
+            ClipPlatform::Windows,
+            &guard,
+            Some((resolver, false, None)),
+        )
+        .unwrap();
+        assert!(!unconcealed.mimes.iter().any(|(m, _)| m == MIME_KDE_PASSWORD_HINT));
     }
 }

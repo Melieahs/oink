@@ -19,7 +19,7 @@ pub const CAPABILITIES: &[&str] = &[
     // these implemented Mac receive contracts, or every grant projects them out.
     #[cfg(target_os = "macos")]
     "oink.files.safe-symlinks/1",
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     "oink.files.exec-bits/1",
 ];
 

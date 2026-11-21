@@ -90,14 +90,14 @@ impl Fingerprint {
             created: metadata.created().ok(),
             directory: metadata.is_dir(),
             exec_bits: {
-                #[cfg(target_os = "macos")]
+                #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     metadata
                         .is_file()
                         .then(|| (metadata.permissions().mode() & 0o111) as u16)
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(unix))]
                 {
                     None
                 }

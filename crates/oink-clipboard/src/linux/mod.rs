@@ -1,21 +1,27 @@
 //! Linux (Wayland) clipboard backend via `ext_data_control_manager_v1`.
 
+mod files;
 mod formats;
+pub(crate) mod received;
 mod wayland;
 
 use std::io::{self, Cursor};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use oink_foundation::DeviceId;
 use oink_foundation::clipboard::{ClipData, ClipPlatform, ClipSnapshot, Sensitivity};
-use oink_foundation::content::{ClipId, OfferId};
+use oink_foundation::content::{ClipId, NodeId, OfferId};
 
-use self::formats::{LinuxTranslator, MIME_KDE_PASSWORD_HINT, build_inventory, is_kde_secret, mime_from_format};
+use self::formats::{
+    LinuxTranslator, MIME_GNOME_COPIED_FILES, MIME_KDE_PASSWORD_HINT, MIME_URI_LIST, build_inventory, decode_utf_text,
+    is_kde_secret, mime_from_format, parse_gnome_copied_files, parse_uri_list, text_matches_copied_paths,
+};
 use self::wayland::WaylandClient;
+use crate::content::namespace::Namespace;
 use crate::content::{self, Provider, ReaderGuard, Translator};
-use crate::model::{Inventory, REPRESENTATION_BYTES, RepresentationId, Unavailable};
+use crate::model::{Inventory, REPRESENTATION_BYTES, RepresentationId, StandardFormat, Unavailable};
 use crate::{CapturedClipboard, ChangeHandler, ClipboardBackend, ClipboardError, NativeSpec};
 
 pub(crate) fn backend() -> Result<Box<dyn ClipboardBackend>, ClipboardError> {
@@ -31,6 +37,10 @@ struct LinuxClipboard {
 }
 
 impl ClipboardBackend for LinuxClipboard {
+    fn initialize_store(&self, data: PathBuf) {
+        received::initialize(data);
+    }
+
     fn change_count(&self) -> u64 {
         self.client.change_count()
     }
@@ -62,7 +72,12 @@ impl ClipboardBackend for LinuxClipboard {
         let Some(provider) = captured.content else {
             return Ok(captured.snapshot);
         };
-        Ok(formats::snapshot_from_provider(provider.as_ref(), captured.snapshot))
+        let mut snapshot = formats::snapshot_from_provider(provider.as_ref(), captured.snapshot);
+        let roots = provider.inventory().roots;
+        if !roots.is_empty() {
+            snapshot.items.push(ClipData::FileRoots(roots));
+        }
+        Ok(snapshot)
     }
 
     fn capture(&self, _data: &Path) -> Result<CapturedClipboard, ClipboardError> {
@@ -74,7 +89,7 @@ impl ClipboardBackend for LinuxClipboard {
             },
             generation: count,
         };
-        let inventory = build_inventory(offer_id, &mimes);
+        let mut inventory = build_inventory(offer_id, &mimes);
         let sensitivity = match mimes.iter().find(|m| m.eq_ignore_ascii_case(MIME_KDE_PASSWORD_HINT)) {
             Some(hint_mime) => match self.client.read_mime(count, hint_mime, 256) {
                 Ok(bytes) if is_kde_secret(&bytes) => Sensitivity::Concealed,
@@ -85,6 +100,64 @@ impl ClipboardBackend for LinuxClipboard {
             None => Sensitivity::Normal,
         };
 
+        let mut copied_paths = Vec::new();
+        if let Some(uri_mime) = mimes.iter().find(|m| m.eq_ignore_ascii_case(MIME_URI_LIST)) {
+            match self.client.read_mime(count, uri_mime, REPRESENTATION_BYTES as usize) {
+                Ok(bytes) => copied_paths = parse_uri_list(&bytes),
+                Err(err) if content::reason(&err) == Unavailable::Superseded => return Err(ClipboardError::Busy),
+                Err(_) => {}
+            }
+        }
+        if copied_paths.is_empty()
+            && let Some(gnome_mime) = mimes.iter().find(|m| m.eq_ignore_ascii_case(MIME_GNOME_COPIED_FILES))
+        {
+            match self.client.read_mime(count, gnome_mime, REPRESENTATION_BYTES as usize) {
+                Ok(bytes) => copied_paths = parse_gnome_copied_files(&bytes),
+                Err(err) if content::reason(&err) == Unavailable::Superseded => return Err(ClipboardError::Busy),
+                Err(_) => {}
+            }
+        }
+
+        let mut files: Option<Arc<dyn Namespace>> = None;
+        if !copied_paths.is_empty() {
+            let indexed: Vec<(NodeId, PathBuf)> = copied_paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| (NodeId(index as u64 + 1), path.clone()))
+                .collect();
+            match content::namespace::Local::clipboard(indexed) {
+                Ok(ns) => {
+                    let ns: Arc<dyn Namespace> = ns;
+                    inventory = inventory.with_roots(ns.roots());
+                    files = Some(ns);
+                }
+                Err(err) => {
+                    tracing::warn!(reason = ?content::reason(&err), "ignoring unavailable copied file paths");
+                }
+            }
+        }
+
+        if files.is_some() {
+            let text_mime = inventory
+                .items
+                .iter()
+                .flat_map(|item| &item.representations)
+                .find(|rep| rep.standard == Some(StandardFormat::Text))
+                .and_then(|rep| mime_from_format(&rep.format))
+                .map(str::to_owned);
+            if let Some(mime) = text_mime {
+                match self.client.read_mime(count, &mime, REPRESENTATION_BYTES as usize) {
+                    Ok(bytes) => {
+                        if let Ok(text) = decode_utf_text(&bytes) {
+                            strip_matching_file_text(&mut inventory, &text, &copied_paths);
+                        }
+                    }
+                    Err(err) if content::reason(&err) == Unavailable::Superseded => return Err(ClipboardError::Busy),
+                    Err(_) => {}
+                }
+            }
+        }
+
         if self.client.change_count() != count {
             return Err(ClipboardError::Busy);
         }
@@ -93,6 +166,7 @@ impl ClipboardBackend for LinuxClipboard {
             client: Arc::clone(&self.client),
             count,
             inventory: inventory.clone(),
+            files,
         });
         Ok(CapturedClipboard {
             snapshot: ClipSnapshot {
@@ -114,13 +188,16 @@ impl ClipboardBackend for LinuxClipboard {
 
     fn write_native_cancellable(
         &self,
-        spec: NativeSpec,
+        mut spec: NativeSpec,
         guard: ReaderGuard,
         current: ReaderGuard,
     ) -> Result<u64, ClipboardError> {
         current().map_err(|_| ClipboardError::Busy)?;
+        spec.prepare_promises_while(&|| current().is_ok())
+            .map_err(|error| ClipboardError::ContentUnavailable(content::reason(&error)))?;
         let target = self.remote_target(spec.inventory.platform);
-        let payload = formats::prepare_native_payload(&spec, target, &current)?;
+        let lazy_files = files::create_lazy_file_payload(&spec)?;
+        let payload = formats::prepare_native_payload_with_files(&spec, target, &current, lazy_files)?;
         current().map_err(|_| ClipboardError::Busy)?;
         self.client.publish(payload, guard)
     }
@@ -146,10 +223,24 @@ impl ClipboardBackend for LinuxClipboard {
     }
 }
 
+fn strip_matching_file_text(inventory: &mut Inventory, text: &str, copied_paths: &[PathBuf]) {
+    if !text_matches_copied_paths(text, copied_paths) {
+        return;
+    }
+    for item in &mut inventory.items {
+        item.representations
+            .retain(|rep| rep.standard != Some(StandardFormat::Text));
+    }
+    inventory
+        .items
+        .retain(|item| !item.representations.is_empty() || item.file.is_some());
+}
+
 struct LinuxProvider {
     client: Arc<WaylandClient>,
     count: u64,
     inventory: Inventory,
+    files: Option<Arc<dyn Namespace>>,
 }
 
 impl LinuxProvider {
@@ -192,6 +283,16 @@ impl Provider for LinuxProvider {
     fn translator(&self) -> Arc<dyn Translator> {
         Arc::new(LinuxTranslator)
     }
+
+    fn namespace(&self) -> Option<Arc<dyn Namespace>> {
+        self.files.clone()
+    }
+
+    fn cancel(&self) {
+        if let Some(files) = &self.files {
+            files.cancel();
+        }
+    }
 }
 
 struct SharedBytes(Arc<Vec<u8>>);
@@ -199,5 +300,55 @@ struct SharedBytes(Arc<Vec<u8>>);
 impl AsRef<[u8]> for SharedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux::formats::{MIME_HTML, MIME_TEXT_UTF8};
+
+    #[test]
+    fn strip_matching_file_text_removes_only_matching_text_and_preserves_other_formats() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_a = temp.path().join("alpha.txt");
+        let file_b = temp.path().join("beta.png");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+        let paths = vec![file_a.clone(), file_b.clone()];
+
+        let ns = content::namespace::Local::clipboard(vec![
+            (NodeId(1), file_a.clone()),
+            (NodeId(2), file_b.clone()),
+        ])
+        .unwrap();
+
+        let id = OfferId {
+            clip: ClipId {
+                origin: DeviceId([1; 32]),
+                seq: 1,
+            },
+            generation: 1,
+        };
+        let mut inv = build_inventory(id, &[MIME_TEXT_UTF8.into(), MIME_HTML.into()]).with_roots(ns.roots());
+        let matching_text = format!("{}\n{}", file_a.display(), file_b.display());
+        strip_matching_file_text(&mut inv, &matching_text, &paths);
+        assert_eq!(inv.roots.len(), 2);
+        assert_eq!(inv.items.len(), 1);
+        assert_eq!(inv.items[0].representations.len(), 1);
+        assert_eq!(inv.items[0].representations[0].standard, Some(StandardFormat::Html));
+
+        // File-only offer: text stripped leaves items empty, roots intact, and validates cleanly.
+        let mut file_only = build_inventory(id, &[MIME_TEXT_UTF8.into()]).with_roots(ns.roots());
+        strip_matching_file_text(&mut file_only, &matching_text, &paths);
+        assert!(file_only.items.is_empty());
+        assert_eq!(file_only.roots.len(), 2);
+        assert!(file_only.validate().is_ok());
+
+        // Non-matching text is preserved.
+        let mut mixed = build_inventory(id, &[MIME_TEXT_UTF8.into()]).with_roots(ns.roots());
+        strip_matching_file_text(&mut mixed, "unrelated user text", &paths);
+        assert_eq!(mixed.items.len(), 1);
+        assert_eq!(mixed.items[0].representations[0].standard, Some(StandardFormat::Text));
     }
 }

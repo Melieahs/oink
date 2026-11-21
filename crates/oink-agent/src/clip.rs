@@ -1257,6 +1257,14 @@ impl Task {
                 bytes = bytes.saturating_add(n);
             }
         }
+        if !inventory.roots.is_empty() && !kinds.contains(&ClipKind::Files) {
+            kinds.push(ClipKind::Files);
+            for root in &inventory.roots {
+                if let oink_clipboard::model::ContentSize::Known(n) = root.size {
+                    bytes = bytes.saturating_add(n);
+                }
+            }
+        }
         let value = ClipActivity {
             at_ms: crate::layout_sync::now_ms() as i64,
             from_name: (self.name_of)(from),
