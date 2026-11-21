@@ -226,6 +226,20 @@ async fn close_capture_session(sess: ashpd::desktop::Session<InputCapture>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
 }
 
+async fn release_activation(p: &PortalSession, act_id: u32, cursor: Point) {
+    let pos = clamp_in_zones(&p.zones, cursor);
+    let _ = tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        p.proxy.release(
+            &p.session,
+            ReleaseOptions::default()
+                .set_activation_id(act_id)
+                .set_cursor_position((pos.x, pos.y)),
+        ),
+    )
+    .await;
+}
+
 async fn setup_portal_session(
     conn: &ashpd::zbus::Connection,
     proxy: &InputCapture,
@@ -581,17 +595,7 @@ async fn run_capture_loop(
                     }
                 } else if detached && portal_enabled {
                     if let Some(act_id) = active_activation.take() {
-                        let pos = clamp_in_zones(&p.zones, shared.cursor());
-                        let _ = tokio::time::timeout(
-                            PORTAL_CALL_TIMEOUT,
-                            p.proxy.release(
-                                &p.session,
-                                ReleaseOptions::default()
-                                    .set_activation_id(act_id)
-                                    .set_cursor_position((pos.x, pos.y)),
-                            ),
-                        )
-                        .await;
+                        release_activation(p, act_id, shared.cursor()).await;
                     }
                     let _ = tokio::time::timeout(
                         PORTAL_CALL_TIMEOUT,
@@ -752,14 +756,17 @@ async fn run_capture_loop(
                                 if let Some(act_id) = active_activation.take()
                                     && let Some(p) = portal.as_ref()
                                 {
-                                    let pos = clamp_in_zones(&p.zones, shared.cursor());
-                                    let _ = p.proxy.release(
-                                        &p.session,
-                                        ReleaseOptions::default()
-                                            .set_activation_id(act_id)
-                                            .set_cursor_position((pos.x, pos.y)),
-                                    ).await;
+                                    release_activation(p, act_id, shared.cursor()).await;
                                 }
+                                // Wayland InputCapture stops reporting keyboard/button ups
+                                // as soon as focus returns locally; release any held inputs
+                                // immediately so modifiers/keys cannot stick on the peer.
+                                release_held_local(
+                                    &mut driver,
+                                    &mut held_keys,
+                                    &mut held_buttons,
+                                    epoch_origin,
+                                );
                             }
                         }
                     }
@@ -769,14 +776,14 @@ async fn run_capture_loop(
                         if let Some(act_id) = active_activation.take()
                             && let Some(p) = portal.as_ref()
                         {
-                            let pos = clamp_in_zones(&p.zones, at);
-                            let _ = p.proxy.release(
-                                &p.session,
-                                ReleaseOptions::default()
-                                    .set_activation_id(act_id)
-                                    .set_cursor_position((pos.x, pos.y)),
-                            ).await;
+                            release_activation(p, act_id, at).await;
                         }
+                        release_held_local(
+                            &mut driver,
+                            &mut held_keys,
+                            &mut held_buttons,
+                            epoch_origin,
+                        );
                     }
                 }
             }
@@ -790,13 +797,7 @@ async fn run_capture_loop(
                         }
                         let Some(act_id) = sig.activation_id() else { continue };
                         if !driver.capturing {
-                            let pos = clamp_in_zones(&p.zones, shared.cursor());
-                            let _ = p.proxy.release(
-                                &p.session,
-                                ReleaseOptions::default()
-                                    .set_activation_id(act_id)
-                                    .set_cursor_position((pos.x, pos.y)),
-                            ).await;
+                            release_activation(p, act_id, shared.cursor()).await;
                             continue;
                         }
                         if let Some(crossing) = resolve_crossing(
@@ -1299,5 +1300,40 @@ mod tests {
         let events = seen.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event, InputEvent::PointerDelta { dx: 0.0, dy: 0.0 });
+    }
+
+    #[test]
+    fn release_held_local_drains_keys_and_buttons_non_physically() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let notify = Arc::new(Notify::new());
+        let handler: EventHandler = Arc::new(move |ev| {
+            seen_cb.lock().unwrap().push(ev.clone());
+            Disposition::Swallow
+        });
+        let mut driver = TargetDriver::new(CaptureTarget::Handler(handler), notify);
+        let tab = KeyCode::keyboard(0x2B);
+        let mut held_keys = HashSet::from([KeyCode::LEFT_ALT, tab]);
+        let mut held_buttons = HashSet::from([MouseButton::Left]);
+
+        release_held_local(&mut driver, &mut held_keys, &mut held_buttons, Instant::now());
+
+        assert!(held_keys.is_empty());
+        assert!(held_buttons.is_empty());
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| !e.physical));
+        assert!(events.iter().any(|e| e.event == InputEvent::Key {
+            code: KeyCode::LEFT_ALT,
+            pressed: false
+        }));
+        assert!(events.iter().any(|e| e.event == InputEvent::Key {
+            code: tab,
+            pressed: false
+        }));
+        assert!(events.iter().any(|e| e.event == InputEvent::Button {
+            button: MouseButton::Left,
+            pressed: false
+        }));
     }
 }

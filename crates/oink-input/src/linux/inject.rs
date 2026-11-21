@@ -317,6 +317,13 @@ impl EiSenderState {
                 }
             }
             EiEvent::DevicePaused(evt) => {
+                let pausing_emulated = self
+                    .devices
+                    .get(evt.device.device())
+                    .is_some_and(|d| d.emulating);
+                if pausing_emulated {
+                    self.release_held_inputs(conn);
+                }
                 if let Some(dev) = self.devices.get_mut(evt.device.device())
                     && dev.emulating
                 {
@@ -450,7 +457,11 @@ impl EiSenderState {
                     return;
                 };
                 if pressed {
-                    self.held_keys.insert(evdev);
+                    if !self.held_keys.insert(evdev) {
+                        // Wayland clients handle key repeat client-side; avoid
+                        // sending duplicate Press events to libei.
+                        return;
+                    }
                 } else {
                     self.held_keys.remove(&evdev);
                 }
@@ -476,7 +487,7 @@ impl EiSenderState {
         let _ = conn.flush();
     }
 
-    fn release_all(&mut self, conn: &reis::event::Connection) {
+    fn release_held_inputs(&mut self, conn: &reis::event::Connection) {
         let ts = self.now_us();
         let serial = conn.serial();
         let mut sent = false;
@@ -511,6 +522,12 @@ impl EiSenderState {
         } else {
             self.held_buttons.clear();
         }
+        let _ = conn.flush();
+    }
+
+    fn release_all(&mut self, conn: &reis::event::Connection) {
+        self.release_held_inputs(conn);
+        let serial = conn.serial();
         for dev in self.devices.values_mut() {
             if dev.emulating {
                 dev.device.device().stop_emulating(serial);

@@ -127,10 +127,11 @@ impl NodeOptions {
             displays,
             display_backend: Some(Arc::from(display)),
             clipboard,
-            // macOS、Windows backend 都把系统的自动重复作为再一次按下上报（重复只在源机产生），
-            // 都支持在截获回调里切换模式。
+            // macOS、Windows backend 都把系统的自动重复作为再一次按下上报（重复只在源机产生）；
+            // Linux Wayland InputCapture（libei）只上报物理按下/抬起，由路由器在丢抬起时按重新按下自愈。
+            // 各平台均支持在截获回调里切换模式。
             mode_switch_in_callback: true,
-            capture_reports_key_repeat: true,
+            capture_reports_key_repeat: cfg!(not(target_os = "linux")),
             cursor_trail: true,
         })
     }
