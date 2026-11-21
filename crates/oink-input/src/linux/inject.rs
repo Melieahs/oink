@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::{
     ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
@@ -19,7 +19,10 @@ use reis::{
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::SharedState;
+use super::{
+    PORTAL_CALL_TIMEOUT, ReconnectBackoff, SharedState, portal_call, portal_session_connection,
+    portal_start_timeout,
+};
 use super::keymap;
 use crate::InputError;
 
@@ -163,48 +166,79 @@ struct SenderSession {
     ei_events: reis::tokio::EiConvertEventStream,
 }
 
-async fn connect_remote_desktop() -> Result<SenderSession, String> {
-    let proxy = RemoteDesktop::new()
-        .await
-        .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
-    let session = proxy
-        .create_session(CreateSessionOptions::default())
-        .await
-        .map_err(|e| format!("RemoteDesktop::create_session failed: {e}"))?;
+async fn close_inject_session(sess: ashpd::desktop::Session<RemoteDesktop>) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
+}
+
+async fn setup_remote_desktop(
+    proxy: &RemoteDesktop,
+    session: &ashpd::desktop::Session<RemoteDesktop>,
+) -> Result<(reis::event::Connection, reis::tokio::EiConvertEventStream), String> {
     let token = read_token();
+    let has_token = token.is_some();
     let select = SelectDevicesOptions::default()
         .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
         .set_persist_mode(PersistMode::ExplicitlyRevoked)
         .set_restore_token(token.as_deref());
-    proxy
-        .select_devices(&session, select)
-        .await
-        .map_err(|e| format!("RemoteDesktop::select_devices failed: {e}"))?;
-    let selected = proxy
-        .start(&session, None, StartOptions::default())
-        .await
-        .map_err(|e| format!("RemoteDesktop::start failed: {e}"))?
-        .response()
-        .map_err(|e| format!("RemoteDesktop::start rejected: {e}"))?;
+    portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "RemoteDesktop::select_devices",
+        proxy.select_devices(session, select),
+    )
+    .await?;
+    let selected = portal_call(
+        portal_start_timeout(has_token),
+        "RemoteDesktop::start",
+        proxy.start(session, None, StartOptions::default()),
+    )
+    .await?
+    .response()
+    .map_err(|e| format!("RemoteDesktop::start rejected: {e}"))?;
     if let Some(tok) = selected.restore_token() {
         save_token(tok);
     }
-    let fd = proxy
-        .connect_to_eis(&session, ConnectToEISOptions::default())
-        .await
-        .map_err(|e| format!("RemoteDesktop::connect_to_eis failed: {e}"))?;
+    let fd = portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "RemoteDesktop::connect_to_eis",
+        proxy.connect_to_eis(session, ConnectToEISOptions::default()),
+    )
+    .await?;
     let stream = UnixStream::from(fd);
     let context = ei::Context::new(stream).map_err(|e| format!("ei::Context::new failed: {e}"))?;
-    let (connection, ei_events) = context
-        .handshake_tokio("oink-inject", ei::handshake::ContextType::Sender)
-        .await
-        .map_err(|e| format!("RemoteDesktop EIS handshake failed: {e}"))?;
-    Ok(SenderSession {
-        _proxy: proxy,
-        session,
-        connection,
-        ei_events,
-    })
+    portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "RemoteDesktop EIS handshake",
+        context.handshake_tokio("oink-inject", ei::handshake::ContextType::Sender),
+    )
+    .await
+}
+
+async fn connect_remote_desktop() -> Result<SenderSession, String> {
+    let conn = portal_session_connection().await?;
+    let proxy = portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "RemoteDesktop portal proxy",
+        RemoteDesktop::with_connection(conn),
+    )
+    .await?;
+    let session = portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "RemoteDesktop::create_session",
+        proxy.create_session(CreateSessionOptions::default()),
+    )
+    .await?;
+    match setup_remote_desktop(&proxy, &session).await {
+        Ok((connection, ei_events)) => Ok(SenderSession {
+            _proxy: proxy,
+            session,
+            connection,
+            ei_events,
+        }),
+        Err(err) => {
+            close_inject_session(session).await;
+            Err(err)
+        }
+    }
 }
 
 struct EiSenderDevice {
@@ -512,25 +546,46 @@ fn clamp_to_regions(regions: &[Region], p: Point) -> Point {
     }
 }
 
+fn spawn_inject_connect(
+    portal_tx: &tokio_mpsc::UnboundedSender<Result<SenderSession, String>>,
+    backoff: &mut ReconnectBackoff,
+) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        let _ = portal_tx.send(Err("WAYLAND_DISPLAY not set".into()));
+        return;
+    }
+    if !backoff.begin_attempt() {
+        return;
+    }
+    let tx = portal_tx.clone();
+    tokio::task::spawn_local(async move {
+        let _ = tx.send(connect_remote_desktop().await);
+    });
+}
+
 async fn run_inject_worker(
     mut rx: tokio_mpsc::UnboundedReceiver<InjectMsg>,
     avail: Arc<AtomicU8>,
     shared: Arc<SharedState>,
 ) {
     let (portal_tx, mut portal_rx) = tokio_mpsc::unbounded_channel::<Result<SenderSession, String>>();
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        tokio::task::spawn_local(async move {
-            let _ = portal_tx.send(connect_remote_desktop().await);
-        });
-    } else {
-        let _ = portal_tx.send(Err("WAYLAND_DISPLAY not set".into()));
-    }
+    let mut backoff = ReconnectBackoff::new();
+    spawn_inject_connect(&portal_tx, &mut backoff);
 
     let mut sender: Option<SenderSession> = None;
     let mut state = EiSenderState::new(shared.cursor());
     let mut pending_events: Vec<InjectEvent> = Vec::new();
 
     loop {
+        let reconnect_fut = async {
+            match backoff.deadline() {
+                Some(deadline) => {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         let next_ei = async {
             if let Some(s) = sender.as_mut() {
                 s.ei_events.next().await
@@ -540,16 +595,34 @@ async fn run_inject_worker(
         };
 
         tokio::select! {
+            _ = reconnect_fut => {
+                spawn_inject_connect(&portal_tx, &mut backoff);
+            }
             Some(msg) = portal_rx.recv() => {
                 match msg {
                     Ok(s) => {
+                        if let Some(old) = sender.take() {
+                            state.release_all(&old.connection);
+                            close_inject_session(old.session).await;
+                        }
+                        state = EiSenderState::new(shared.cursor());
+                        backoff.mark_connected();
                         avail.store(AVAIL_READY, Ordering::Release);
                         sender = Some(s);
                     }
                     Err(err) => {
-                        tracing::info!(reason = %err, "Linux RemoteDesktop portal unavailable");
                         avail.store(AVAIL_DENIED, Ordering::Release);
                         pending_events.clear();
+                        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                            let delay = backoff.schedule_after_failure(tokio::time::Instant::now());
+                            tracing::warn!(
+                                reason = %err,
+                                retry_secs = delay.as_secs(),
+                                "Linux RemoteDesktop portal unavailable; scheduling reconnect"
+                            );
+                        } else {
+                            tracing::info!(reason = %err, "Linux RemoteDesktop portal unavailable");
+                        }
                     }
                 }
             }
@@ -602,10 +675,13 @@ async fn run_inject_worker(
             }
             maybe_ei = next_ei => {
                 let Some(Ok(ev)) = maybe_ei else {
-                    if sender.is_some() {
-                        tracing::warn!("RemoteDesktop EIS stream closed");
-                        sender = None;
+                    if let Some(dead) = sender.take() {
+                        tracing::warn!("RemoteDesktop EIS stream closed; scheduling reconnect");
+                        close_inject_session(dead.session).await;
+                        state = EiSenderState::new(shared.cursor());
+                        pending_events.clear();
                         avail.store(AVAIL_DENIED, Ordering::Release);
+                        backoff.schedule_immediate_reconnect(tokio::time::Instant::now());
                     }
                     continue;
                 };
@@ -624,6 +700,6 @@ async fn run_inject_worker(
 
     if let Some(s) = sender.take() {
         state.release_all(&s.connection);
-        let _ = s.session.close().await;
+        close_inject_session(s.session).await;
     }
 }

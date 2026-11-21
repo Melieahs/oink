@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::input_capture::{
@@ -21,7 +21,10 @@ use oink_foundation::input::{
 use reis::{ei, event::DeviceCapability, event::EiEvent};
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 
-use super::SharedState;
+use super::{
+    PORTAL_CALL_TIMEOUT, ReconnectBackoff, SharedState, portal_call, portal_session_connection,
+    portal_start_timeout,
+};
 use super::activation::{resolve_crossing, synthesize_crossing};
 use super::barriers::{BarrierSpec, ZoneRect, compute_barriers};
 use super::keymap;
@@ -137,6 +140,7 @@ fn spawn_capture(
 }
 
 struct PortalSession {
+    conn: ashpd::zbus::Connection,
     proxy: InputCapture,
     session: ashpd::desktop::Session<InputCapture>,
     zones: Vec<ZoneRect>,
@@ -158,9 +162,12 @@ enum PortalSignal {
     ZonesChanged(ZonesChanged),
 }
 
-fn spawn_signal_forwarder(sig_tx: tokio_mpsc::UnboundedSender<PortalSignal>) {
+fn spawn_signal_forwarder(
+    conn: ashpd::zbus::Connection,
+    sig_tx: tokio_mpsc::UnboundedSender<PortalSignal>,
+) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
-        let Ok(sig_proxy) = InputCapture::new().await else {
+        let Ok(sig_proxy) = InputCapture::with_connection(conn).await else {
             return;
         };
         let (Ok(mut s_act), Ok(mut s_deact), Ok(mut s_dis), Ok(mut s_zones)) = (
@@ -188,7 +195,7 @@ fn spawn_signal_forwarder(sig_tx: tokio_mpsc::UnboundedSender<PortalSignal>) {
                 else => break,
             }
         }
-    });
+    })
 }
 
 fn token_path() -> std::path::PathBuf {
@@ -215,76 +222,121 @@ fn save_token(token: &str) {
     }
 }
 
-async fn connect_portal() -> Result<PortalSession, String> {
-    let proxy = InputCapture::new()
-        .await
-        .map_err(|e| format!("InputCapture portal unavailable: {e}"))?;
+async fn close_capture_session(sess: ashpd::desktop::Session<InputCapture>) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
+}
+
+async fn setup_portal_session(
+    conn: &ashpd::zbus::Connection,
+    proxy: &InputCapture,
+    session: &ashpd::desktop::Session<InputCapture>,
+    started: bool,
+    stored_token: Option<String>,
+) -> Result<(Vec<ZoneRect>, u32, Vec<BarrierSpec>, reis::event::Connection, reis::tokio::EiConvertEventStream), String> {
     let caps = Capabilities::KEYBOARD | Capabilities::POINTER;
-    let stored_token = read_token();
-
-    let session = match proxy.create_session2(CreateSession2Options::default()).await {
-        Ok(sess) => {
-            let opts = StartOptions::default()
-                .set_capabilities(caps)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                .set_restore_token(stored_token);
-            let req = proxy
-                .start(&sess, None, opts)
-                .await
-                .map_err(|e| format!("InputCapture::start failed: {e}"))?;
-            let resp = req
-                .response()
-                .map_err(|e| format!("InputCapture::start rejected: {e}"))?;
-            if let Some(tok) = resp.restore_token() {
-                save_token(tok);
-            }
-            sess
+    if started {
+        let has_token = stored_token.is_some();
+        let opts = StartOptions::default()
+            .set_capabilities(caps)
+            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_restore_token(stored_token);
+        let req = portal_call(
+            portal_start_timeout(has_token),
+            "InputCapture::start",
+            proxy.start(session, None, opts),
+        )
+        .await?;
+        let resp = req
+            .response()
+            .map_err(|e| format!("InputCapture::start rejected: {e}"))?;
+        if let Some(tok) = resp.restore_token() {
+            save_token(tok);
         }
-        Err(ashpd::Error::RequiresVersion(_, _)) => {
-            let opts = CreateSessionOptions::default().set_capabilities(caps);
-            let (sess, _avail) = proxy
-                .create_session(None, opts)
-                .await
-                .map_err(|e| format!("InputCapture::create_session failed: {e}"))?;
-            sess
-        }
-        Err(e) => return Err(format!("InputCapture::create_session2 failed: {e}")),
-    };
+    }
 
-    let fd = proxy
-        .connect_to_eis(&session, ConnectToEISOptions::default())
-        .await
-        .map_err(|e| format!("InputCapture::connect_to_eis failed: {e}"))?;
+    let fd = portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "InputCapture::connect_to_eis",
+        proxy.connect_to_eis(session, ConnectToEISOptions::default()),
+    )
+    .await?;
     let stream = UnixStream::from(fd);
     let ei_ctx = ei::Context::new(stream).map_err(|e| format!("ei::Context::new failed: {e}"))?;
-    let (connection, ei_events) = ei_ctx
-        .handshake_tokio("oink-capture", ei::handshake::ContextType::Receiver)
-        .await
-        .map_err(|e| format!("EIS handshake failed: {e}"))?;
+    let (connection, ei_events) = portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "InputCapture EIS handshake",
+        ei_ctx.handshake_tokio("oink-capture", ei::handshake::ContextType::Receiver),
+    )
+    .await?;
 
-    let zones_resp = proxy
-        .zones(&session, GetZonesOptions::default())
-        .await
-        .map_err(|e| format!("InputCapture::zones failed: {e}"))?
-        .response()
-        .map_err(|e| format!("InputCapture::zones response failed: {e}"))?;
+    let zones_resp = portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "InputCapture::zones",
+        proxy.zones(session, GetZonesOptions::default()),
+    )
+    .await?
+    .response()
+    .map_err(|e| format!("InputCapture::zones response failed: {e}"))?;
     let zones: Vec<ZoneRect> = zones_resp
         .regions()
         .iter()
         .filter_map(ZoneRect::from_region)
         .collect();
     let zone_set = zones_resp.zone_set();
-    let barriers = apply_barriers(&proxy, &session, &zones, zone_set).await?;
+    let barriers = apply_barriers(proxy, session, &zones, zone_set).await?;
+    let _ = conn;
+    Ok((zones, zone_set, barriers, connection, ei_events))
+}
 
-    Ok(PortalSession {
-        proxy,
-        session,
-        zones,
-        zone_set,
-        barriers,
-        connection,
-        ei_events,
-    })
+async fn connect_portal() -> Result<PortalSession, String> {
+    let conn = portal_session_connection().await?;
+    let proxy = portal_call(
+        PORTAL_CALL_TIMEOUT,
+        "InputCapture portal proxy",
+        InputCapture::with_connection(conn.clone()),
+    )
+    .await?;
+    let caps = Capabilities::KEYBOARD | Capabilities::POINTER;
+    let stored_token = read_token();
+    let has_token = stored_token.is_some();
+
+    let (session, needs_start) = match tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        proxy.create_session2(CreateSession2Options::default()),
+    )
+    .await
+    {
+        Ok(Ok(sess)) => (sess, true),
+        Ok(Err(ashpd::Error::RequiresVersion(_, _))) => {
+            let opts = CreateSessionOptions::default().set_capabilities(caps);
+            let (sess, _avail) = portal_call(
+                portal_start_timeout(has_token),
+                "InputCapture::create_session",
+                proxy.create_session(None, opts),
+            )
+            .await?;
+            (sess, false)
+        }
+        Ok(Err(e)) => return Err(format!("InputCapture::create_session2 failed: {e}")),
+        Err(_) => return Err("InputCapture::create_session2 timed out".into()),
+    };
+
+    match setup_portal_session(&conn, &proxy, &session, needs_start, stored_token).await {
+        Ok((zones, zone_set, barriers, connection, ei_events)) => Ok(PortalSession {
+            conn,
+            proxy,
+            session,
+            zones,
+            zone_set,
+            barriers,
+            connection,
+            ei_events,
+        }),
+        Err(err) => {
+            close_capture_session(session).await;
+            Err(err)
+        }
+    }
 }
 
 async fn apply_barriers(
@@ -295,17 +347,20 @@ async fn apply_barriers(
 ) -> Result<Vec<BarrierSpec>, String> {
     let mut specs = compute_barriers(zones);
     let portal_barriers: Vec<_> = specs.iter().map(|b| b.to_portal()).collect();
-    let resp = proxy
-        .set_pointer_barriers(
+    let resp = tokio::time::timeout(
+        PORTAL_CALL_TIMEOUT,
+        proxy.set_pointer_barriers(
             session,
             &portal_barriers,
             zone_set,
             SetPointerBarriersOptions::default(),
-        )
-        .await
-        .map_err(|e| format!("SetPointerBarriers failed: {e}"))?
-        .response()
-        .map_err(|e| format!("SetPointerBarriers response failed: {e}"))?;
+        ),
+    )
+    .await
+    .map_err(|_| "SetPointerBarriers timed out".to_owned())?
+    .map_err(|e| format!("SetPointerBarriers failed: {e}"))?
+    .response()
+    .map_err(|e| format!("SetPointerBarriers response failed: {e}"))?;
 
     let failed: HashSet<_> = resp.failed_barriers().iter().copied().collect();
     if !failed.is_empty() {
@@ -417,6 +472,53 @@ impl TargetDriver {
     }
 }
 
+fn spawn_portal_connect(
+    portal_tx: &tokio_mpsc::UnboundedSender<PortalMsg>,
+    backoff: &mut ReconnectBackoff,
+) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        let _ = portal_tx.send(PortalMsg::Unavailable("WAYLAND_DISPLAY not set".into()));
+        return;
+    }
+    if !backoff.begin_attempt() {
+        return;
+    }
+    let tx = portal_tx.clone();
+    tokio::task::spawn_local(async move {
+        match connect_portal().await {
+            Ok(p) => {
+                let _ = tx.send(PortalMsg::Ready(Box::new(p)));
+            }
+            Err(err) => {
+                let _ = tx.send(PortalMsg::Unavailable(err));
+            }
+        }
+    });
+}
+
+fn reset_portal_session(
+    portal: &mut Option<PortalSession>,
+    signal_task: &mut Option<tokio::task::JoinHandle<()>>,
+    portal_enabled: &mut bool,
+    active_activation: &mut Option<u32>,
+    local_mode_remote: &mut bool,
+    driver: &mut TargetDriver,
+    held_keys: &mut HashSet<KeyCode>,
+    held_buttons: &mut HashSet<MouseButton>,
+    epoch_origin: Instant,
+) {
+    if let Some(task) = signal_task.take() {
+        task.abort();
+    }
+    *portal = None;
+    *portal_enabled = false;
+    *active_activation = None;
+    *local_mode_remote = false;
+    release_held_local(driver, held_keys, held_buttons, epoch_origin);
+    driver.wake_pending.store(true, Ordering::Release);
+    driver.set_portal_available(false);
+}
+
 async fn run_capture_loop(
     target: CaptureTarget,
     shared: Arc<SharedState>,
@@ -427,12 +529,14 @@ async fn run_capture_loop(
     let notify = Arc::new(Notify::new());
     let mut driver = TargetDriver::new(target, Arc::clone(&notify));
     let mut portal: Option<PortalSession> = None;
+    let mut signal_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_activation: Option<u32> = None;
     let mut held_keys: HashSet<KeyCode> = HashSet::new();
     let mut held_buttons: HashSet<MouseButton> = HashSet::new();
     let mut portal_enabled = false;
     let mut local_mode_remote = false;
     let epoch_origin = Instant::now();
+    let mut backoff = ReconnectBackoff::new();
 
     let (mut due, _, _) = driver.poll(false);
     driver.wake_pending.store(false, Ordering::Release);
@@ -440,20 +544,7 @@ async fn run_capture_loop(
     let _ = ready_tx.send(Ok(()));
 
     let (portal_tx, mut portal_rx) = tokio_mpsc::unbounded_channel::<PortalMsg>();
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        tokio::task::spawn_local(async move {
-            match connect_portal().await {
-                Ok(p) => {
-                    let _ = portal_tx.send(PortalMsg::Ready(Box::new(p)));
-                }
-                Err(err) => {
-                    let _ = portal_tx.send(PortalMsg::Unavailable(err));
-                }
-            }
-        });
-    } else {
-        let _ = portal_tx.send(PortalMsg::Unavailable("WAYLAND_DISPLAY not set".into()));
-    }
+    spawn_portal_connect(&portal_tx, &mut backoff);
 
     let (sig_tx, mut sig_rx) = tokio_mpsc::unbounded_channel::<PortalSignal>();
 
@@ -467,31 +558,67 @@ async fn run_capture_loop(
             if driver.stopped {
                 break;
             }
+            let mut enable_failed = false;
             if let Some(p) = portal.as_ref() {
                 if attached || (driver.capturing && !portal_enabled) {
-                    if let Err(e) = p.proxy.enable(&p.session, EnableOptions::default()).await {
-                        tracing::warn!(%e, "InputCapture::enable failed");
-                    } else {
-                        portal_enabled = true;
+                    match tokio::time::timeout(
+                        PORTAL_CALL_TIMEOUT,
+                        p.proxy.enable(&p.session, EnableOptions::default()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            portal_enabled = true;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!(%e, "InputCapture::enable failed; scheduling reconnect");
+                            enable_failed = true;
+                        }
+                        Err(_) => {
+                            tracing::warn!("InputCapture::enable timed out; scheduling reconnect");
+                            enable_failed = true;
+                        }
                     }
                 } else if detached && portal_enabled {
                     if let Some(act_id) = active_activation.take() {
                         let pos = clamp_in_zones(&p.zones, shared.cursor());
-                        let _ = p
-                            .proxy
-                            .release(
+                        let _ = tokio::time::timeout(
+                            PORTAL_CALL_TIMEOUT,
+                            p.proxy.release(
                                 &p.session,
                                 ReleaseOptions::default()
                                     .set_activation_id(act_id)
                                     .set_cursor_position((pos.x, pos.y)),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                     }
-                    let _ = p.proxy.disable(&p.session, DisableOptions::default()).await;
+                    let _ = tokio::time::timeout(
+                        PORTAL_CALL_TIMEOUT,
+                        p.proxy.disable(&p.session, DisableOptions::default()),
+                    )
+                    .await;
                     portal_enabled = false;
                     local_mode_remote = false;
                     release_held_local(&mut driver, &mut held_keys, &mut held_buttons, epoch_origin);
                 }
+            }
+            if enable_failed {
+                if let Some(dead) = portal.take() {
+                    close_capture_session(dead.session).await;
+                }
+                reset_portal_session(
+                    &mut portal,
+                    &mut signal_task,
+                    &mut portal_enabled,
+                    &mut active_activation,
+                    &mut local_mode_remote,
+                    &mut driver,
+                    &mut held_keys,
+                    &mut held_buttons,
+                    epoch_origin,
+                );
+                backoff.schedule_immediate_reconnect(tokio::time::Instant::now());
             }
         }
 
@@ -499,6 +626,15 @@ async fn run_capture_loop(
             match due {
                 Some(deadline) => {
                     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        let reconnect_fut = async {
+            match backoff.deadline() {
+                Some(deadline) => {
+                    tokio::time::sleep_until(deadline).await;
                 }
                 None => std::future::pending::<()>().await,
             }
@@ -517,26 +653,88 @@ async fn run_capture_loop(
             _ = sleep_fut => {
                 driver.wake_pending.store(true, Ordering::Release);
             }
+            _ = reconnect_fut => {
+                spawn_portal_connect(&portal_tx, &mut backoff);
+            }
             Some(msg) = portal_rx.recv() => {
                 driver.wake_pending.store(true, Ordering::Release);
                 match msg {
                     PortalMsg::Ready(p) => {
-                        spawn_signal_forwarder(sig_tx.clone());
+                        if let Some(old) = portal.take() {
+                            close_capture_session(old.session).await;
+                        }
+                        if let Some(old_sig) = signal_task.take() {
+                            old_sig.abort();
+                        }
+                        signal_task = Some(spawn_signal_forwarder(p.conn.clone(), sig_tx.clone()));
+                        backoff.mark_connected();
                         portal = Some(*p);
                         let (next_due, _, _) = driver.poll(true);
                         due = next_due;
                         if let Some(p) = portal.as_ref()
                             && driver.capturing
                         {
-                            if p.proxy.enable(&p.session, EnableOptions::default()).await.is_ok() {
-                                portal_enabled = true;
+                            match tokio::time::timeout(
+                                PORTAL_CALL_TIMEOUT,
+                                p.proxy.enable(&p.session, EnableOptions::default()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    portal_enabled = true;
+                                    driver.set_portal_available(true);
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::warn!(%e, "InputCapture::enable failed on connect; scheduling reconnect");
+                                    if let Some(dead) = portal.take() {
+                                        close_capture_session(dead.session).await;
+                                    }
+                                    reset_portal_session(
+                                        &mut portal,
+                                        &mut signal_task,
+                                        &mut portal_enabled,
+                                        &mut active_activation,
+                                        &mut local_mode_remote,
+                                        &mut driver,
+                                        &mut held_keys,
+                                        &mut held_buttons,
+                                        epoch_origin,
+                                    );
+                                    backoff.schedule_after_failure(tokio::time::Instant::now());
+                                }
+                                Err(_) => {
+                                    tracing::warn!("InputCapture::enable timed out on connect; scheduling reconnect");
+                                    if let Some(dead) = portal.take() {
+                                        close_capture_session(dead.session).await;
+                                    }
+                                    reset_portal_session(
+                                        &mut portal,
+                                        &mut signal_task,
+                                        &mut portal_enabled,
+                                        &mut active_activation,
+                                        &mut local_mode_remote,
+                                        &mut driver,
+                                        &mut held_keys,
+                                        &mut held_buttons,
+                                        epoch_origin,
+                                    );
+                                    backoff.schedule_after_failure(tokio::time::Instant::now());
+                                }
                             }
-                            driver.set_portal_available(true);
                         }
                     }
                     PortalMsg::Unavailable(err) => {
-                        tracing::info!(reason = %err, "Linux InputCapture portal inactive");
                         driver.set_portal_available(false);
+                        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                            let delay = backoff.schedule_after_failure(tokio::time::Instant::now());
+                            tracing::warn!(
+                                reason = %err,
+                                retry_secs = delay.as_secs(),
+                                "Linux InputCapture portal inactive; scheduling reconnect"
+                            );
+                        } else {
+                            tracing::info!(reason = %err, "Linux InputCapture portal inactive");
+                        }
                     }
                 }
             }
@@ -658,7 +856,11 @@ async fn run_capture_loop(
                     PortalSignal::ZonesChanged(sig) => {
                         if let Some(p) = portal.as_mut()
                             && session_matches(&p.session, sig.session_handle().as_str())
-                            && let Ok(req) = p.proxy.zones(&p.session, GetZonesOptions::default()).await
+                            && let Ok(Ok(req)) = tokio::time::timeout(
+                                PORTAL_CALL_TIMEOUT,
+                                p.proxy.zones(&p.session, GetZonesOptions::default()),
+                            )
+                            .await
                             && let Ok(zones_resp) = req.response()
                         {
                             p.zones = zones_resp.regions().iter().filter_map(ZoneRect::from_region).collect();
@@ -667,7 +869,14 @@ async fn run_capture_loop(
                                 p.barriers = barriers;
                             }
                             if driver.capturing {
-                                portal_enabled = p.proxy.enable(&p.session, EnableOptions::default()).await.is_ok();
+                                portal_enabled = matches!(
+                                    tokio::time::timeout(
+                                        PORTAL_CALL_TIMEOUT,
+                                        p.proxy.enable(&p.session, EnableOptions::default()),
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                );
                             }
                         }
                     }
@@ -675,14 +884,21 @@ async fn run_capture_loop(
             }
             maybe_ei = next_ei => {
                 let Some(Ok(ev)) = maybe_ei else {
-                    if portal.is_some() {
-                        tracing::warn!("InputCapture EIS stream closed");
-                        portal = None;
-                        portal_enabled = false;
-                        active_activation = None;
-                        local_mode_remote = false;
-                        driver.wake_pending.store(true, Ordering::Release);
-                        driver.set_portal_available(false);
+                    if let Some(dead) = portal.take() {
+                        tracing::warn!("InputCapture EIS stream closed; scheduling reconnect");
+                        close_capture_session(dead.session).await;
+                        reset_portal_session(
+                            &mut portal,
+                            &mut signal_task,
+                            &mut portal_enabled,
+                            &mut active_activation,
+                            &mut local_mode_remote,
+                            &mut driver,
+                            &mut held_keys,
+                            &mut held_buttons,
+                            epoch_origin,
+                        );
+                        backoff.schedule_immediate_reconnect(tokio::time::Instant::now());
                     }
                     continue;
                 };
@@ -726,35 +942,52 @@ async fn run_capture_loop(
                 }
                 flush_pending_motion(&mut pending_motion, &mut driver);
                 if stream_closed {
-                    tracing::warn!("InputCapture EIS stream closed");
-                    portal = None;
-                    portal_enabled = false;
-                    active_activation = None;
-                    local_mode_remote = false;
-                    driver.wake_pending.store(true, Ordering::Release);
-                    driver.set_portal_available(false);
+                    tracing::warn!("InputCapture EIS stream closed; scheduling reconnect");
+                    if let Some(dead) = portal.take() {
+                        close_capture_session(dead.session).await;
+                    }
+                    reset_portal_session(
+                        &mut portal,
+                        &mut signal_task,
+                        &mut portal_enabled,
+                        &mut active_activation,
+                        &mut local_mode_remote,
+                        &mut driver,
+                        &mut held_keys,
+                        &mut held_buttons,
+                        epoch_origin,
+                    );
+                    backoff.schedule_immediate_reconnect(tokio::time::Instant::now());
                 }
             }
         }
     }
 
+    if let Some(task) = signal_task.take() {
+        task.abort();
+    }
     if let Some(p) = portal.take() {
         if let Some(act_id) = active_activation.take() {
             let pos = clamp_in_zones(&p.zones, shared.cursor());
-            let _ = p
-                .proxy
-                .release(
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                p.proxy.release(
                     &p.session,
                     ReleaseOptions::default()
                         .set_activation_id(act_id)
                         .set_cursor_position((pos.x, pos.y)),
-                )
-                .await;
+                ),
+            )
+            .await;
         }
         if portal_enabled {
-            let _ = p.proxy.disable(&p.session, DisableOptions::default()).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                p.proxy.disable(&p.session, DisableOptions::default()),
+            )
+            .await;
         }
-        let _ = p.session.close().await;
+        close_capture_session(p.session).await;
     }
     shared.set_capture_active(false);
 }

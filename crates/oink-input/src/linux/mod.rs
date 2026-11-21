@@ -9,6 +9,7 @@ pub(crate) mod keymap;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use oink_foundation::Point;
 use oink_foundation::input::{
@@ -19,6 +20,84 @@ use self::capture::{CaptureCommand, CaptureHandle};
 use self::inject::Injector;
 use crate::capture_loop::CaptureLoop;
 use crate::{EventHandler, InputBackend, InputError};
+
+pub(crate) const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn portal_start_timeout(has_restore_token: bool) -> Duration {
+    Duration::from_secs(if has_restore_token { 30 } else { 60 })
+}
+
+pub(crate) async fn portal_call<T, E: std::fmt::Display>(
+    timeout: Duration,
+    op: &str,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("{op} timed out"))?
+        .map_err(|e| format!("{op} failed: {e}"))
+}
+
+pub(crate) async fn portal_session_connection() -> Result<ashpd::zbus::Connection, String> {
+    portal_call(PORTAL_CALL_TIMEOUT, "D-Bus session connection", ashpd::zbus::Connection::session())
+        .await
+}
+
+#[derive(Debug)]
+pub(crate) struct ReconnectBackoff {
+    attempt: u32,
+    in_flight: bool,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl ReconnectBackoff {
+    const INITIAL_DELAY: Duration = Duration::from_secs(1);
+    const MAX_DELAY: Duration = Duration::from_secs(15);
+
+    pub(crate) fn new() -> Self {
+        Self {
+            attempt: 0,
+            in_flight: false,
+            retry_at: None,
+        }
+    }
+
+    pub(crate) fn begin_attempt(&mut self) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        self.in_flight = true;
+        self.retry_at = None;
+        true
+    }
+
+    pub(crate) fn mark_connected(&mut self) {
+        self.attempt = 0;
+        self.in_flight = false;
+        self.retry_at = None;
+    }
+
+    pub(crate) fn schedule_after_failure(&mut self, now: tokio::time::Instant) -> Duration {
+        let shift = self.attempt.min(4);
+        let delay = Self::INITIAL_DELAY
+            .saturating_mul(1u32 << shift)
+            .min(Self::MAX_DELAY);
+        self.attempt = self.attempt.saturating_add(1);
+        self.in_flight = false;
+        self.retry_at = Some(now + delay);
+        delay
+    }
+
+    pub(crate) fn schedule_immediate_reconnect(&mut self, now: tokio::time::Instant) {
+        self.attempt = 0;
+        self.in_flight = false;
+        self.retry_at = Some(now + Self::INITIAL_DELAY);
+    }
+
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
+        (!self.in_flight).then_some(self.retry_at).flatten()
+    }
+}
 
 pub(crate) fn backend() -> Result<Box<dyn InputBackend>, InputError> {
     Ok(Box::new(LinuxBackend::new()))
@@ -178,5 +257,38 @@ impl InputBackend for LinuxBackend {
             input_monitoring: PermissionState::NotApplicable,
             secure_input_active: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_grows_capped_and_resets_on_connect() {
+        let t0 = tokio::time::Instant::now();
+        let mut backoff = ReconnectBackoff::new();
+        assert!(backoff.begin_attempt());
+        assert!(!backoff.begin_attempt());
+        assert_eq!(backoff.deadline(), None);
+
+        assert_eq!(backoff.schedule_after_failure(t0), Duration::from_secs(1));
+        assert_eq!(backoff.deadline(), Some(t0 + Duration::from_secs(1)));
+
+        assert!(backoff.begin_attempt());
+        assert_eq!(backoff.schedule_after_failure(t0), Duration::from_secs(2));
+        assert!(backoff.begin_attempt());
+        assert_eq!(backoff.schedule_after_failure(t0), Duration::from_secs(4));
+        assert!(backoff.begin_attempt());
+        assert_eq!(backoff.schedule_after_failure(t0), Duration::from_secs(8));
+        assert!(backoff.begin_attempt());
+        assert_eq!(backoff.schedule_after_failure(t0), Duration::from_secs(15));
+        assert!(backoff.begin_attempt());
+        assert_eq!(backoff.schedule_after_failure(t0), Duration::from_secs(15));
+
+        backoff.mark_connected();
+        assert_eq!(backoff.deadline(), None);
+        backoff.schedule_immediate_reconnect(t0);
+        assert_eq!(backoff.deadline(), Some(t0 + Duration::from_secs(1)));
     }
 }
