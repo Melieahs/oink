@@ -61,6 +61,7 @@ GNOME 未实现 `ext-data-control-v1`，Oink 会改用 GNOME 的 XDG portal 完�
 3. 首次启动时请允许 GNOME 的 **Remote Desktop** 与 **Input Capture** portal 授权请求（剪贴板 portal 复用 Remote Desktop 会话）。Oink 会把恢复令牌保存在 `~/.local/share/oink/linux-remote-desktop.token` 与 `~/.local/share/oink/linux-input-capture.token`，后续启动会自动恢复授权、不再重复询问。删除这两个文件并重启 Oink 可强制重新授权。
 4. GNOME 下的剪贴板同步通过 `org.freedesktop.portal.Clipboard` 完成，在后端运行且 portal 会话已授权时可用。如果应用内复制无法同步到对端，请确认两个 token 文件存在、已安装 `xdg-desktop-portal-gnome`，并检查 portal 授权是否被撤销。
 5. 键盘重复延迟/速率、触摸板/鼠标自然滚动会通过 `gsettings` 读取 `org.gnome.desktop.peripherals.{keyboard,touchpad,mouse}`，并每隔几秒刷新。
+6. 由 Mac 控制本 Linux 设备时，Mac 端的“Windows / Linux 按键映射”设置会生效（Linux 沿用 Windows 风格的 Ctrl 布局）；默认的“Mac 手感”会把 Command 映射为 Ctrl、Control 映射为 Super。
 
 服务运行时可用于检查：
 

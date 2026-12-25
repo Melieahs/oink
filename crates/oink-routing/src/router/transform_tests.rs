@@ -74,6 +74,33 @@ fn peer_without_an_input_item_uses_source_os_defaults() {
 }
 
 #[test]
+fn linux_target_applies_mac_feel_mapping_from_source_settings() {
+    let mut r = router(Os::Linux);
+    r.test_connect(SOURCE, 0);
+    r.peers.get_mut(&SOURCE).unwrap().os = Os::MacOS;
+    r.set_input_transforms([(SOURCE, InputTransform::initial("macos"))].into());
+    r.target_key(SOURCE, KeyCode::LEFT_GUI, true);
+    r.target_key(SOURCE, KeyCode::LEFT_GUI, false);
+    r.target_key(SOURCE, KeyCode::LEFT_CTRL, true);
+    r.target_key(SOURCE, KeyCode::LEFT_CTRL, false);
+    assert_eq!(
+        keys(&mut r),
+        [
+            (KeyCode::LEFT_CTRL, true),
+            (KeyCode::LEFT_CTRL, false),
+            (KeyCode::LEFT_GUI, true),
+            (KeyCode::LEFT_GUI, false),
+        ]
+    );
+
+    // A Mac peer with no synced source transform still uses its OS defaults.
+    r.set_input_transforms(HashMap::new());
+    r.target_key(SOURCE, KeyCode::RIGHT_GUI, true);
+    r.target_key(SOURCE, KeyCode::RIGHT_GUI, false);
+    assert_eq!(keys(&mut r), [(KeyCode::RIGHT_CTRL, true), (KeyCode::RIGHT_CTRL, false)]);
+}
+
+#[test]
 fn per_source_self_override_and_down_mapping_cover_repeat_release_and_config_edit() {
     let mut r = router(Os::Windows);
     let a = KeyCode::keyboard(4);

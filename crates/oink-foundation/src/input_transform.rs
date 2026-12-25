@@ -48,23 +48,35 @@ pub struct KeyboardMapping {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_custom: Option<SavedCustomKeymap>,
 }
+fn windows_like_os(os: &str) -> bool {
+    matches!(os, "windows" | "linux")
+}
+
+fn mac_windows_pair(source_os: &str, target_os: &str) -> bool {
+    (source_os == "macos" && windows_like_os(target_os)) || (windows_like_os(source_os) && target_os == "macos")
+}
+
 impl KeyboardMapping {
     pub fn preset(preset: KeyPreset, source_os: &str, target_os: &str) -> Self {
         use KeyCode as K;
-        let pairs: &[(KeyCode, KeyCode)] = match (preset, source_os, target_os) {
-            (KeyPreset::MacFeel, "macos", "windows") | (KeyPreset::MacFeel, "windows", "macos") => &[
-                (K::LEFT_CTRL, K::LEFT_GUI),
-                (K::LEFT_GUI, K::LEFT_CTRL),
-                (K::RIGHT_CTRL, K::RIGHT_GUI),
-                (K::RIGHT_GUI, K::RIGHT_CTRL),
-            ],
-            (KeyPreset::WinFeel, "macos", "windows") | (KeyPreset::WinFeel, "windows", "macos") => &[
-                (K::LEFT_ALT, K::LEFT_GUI),
-                (K::LEFT_GUI, K::LEFT_ALT),
-                (K::RIGHT_ALT, K::RIGHT_GUI),
-                (K::RIGHT_GUI, K::RIGHT_ALT),
-            ],
-            _ => &[],
+        let pairs: &[(KeyCode, KeyCode)] = if mac_windows_pair(source_os, target_os) {
+            match preset {
+                KeyPreset::MacFeel => &[
+                    (K::LEFT_CTRL, K::LEFT_GUI),
+                    (K::LEFT_GUI, K::LEFT_CTRL),
+                    (K::RIGHT_CTRL, K::RIGHT_GUI),
+                    (K::RIGHT_GUI, K::RIGHT_CTRL),
+                ],
+                KeyPreset::WinFeel => &[
+                    (K::LEFT_ALT, K::LEFT_GUI),
+                    (K::LEFT_GUI, K::LEFT_ALT),
+                    (K::RIGHT_ALT, K::RIGHT_GUI),
+                    (K::RIGHT_GUI, K::RIGHT_ALT),
+                ],
+                _ => &[],
+            }
+        } else {
+            &[]
         };
         Self {
             preset,
@@ -76,7 +88,7 @@ impl KeyboardMapping {
     pub fn caps_tap_hold(&self, source_os: &str, target_os: &str, mac_caps_switch: bool) -> Option<CapsTapHold> {
         match self.preset {
             KeyPreset::Custom => self.caps_tap_hold,
-            KeyPreset::MacFeel if source_os == "macos" && target_os == "windows" && mac_caps_switch => {
+            KeyPreset::MacFeel if source_os == "macos" && windows_like_os(target_os) && mac_caps_switch => {
                 Some(CapsTapHold {
                     tap: KeyCode::LEFT_SHIFT,
                     hold: KeyCode::CAPS_LOCK,
@@ -161,7 +173,7 @@ impl InputTransform {
         if source_os == "macos" {
             value.windows.keyboard = KeyboardMapping::preset(KeyPreset::MacFeel, source_os, "windows");
         }
-        if source_os == "windows" {
+        if windows_like_os(source_os) {
             value.macos.keyboard = KeyboardMapping::preset(KeyPreset::MacFeel, source_os, "macos");
         }
         value
@@ -169,7 +181,7 @@ impl InputTransform {
     pub fn resolve(&self, target: DeviceId, target_os: &str) -> TargetTransform {
         let mut value = match target_os {
             "macos" => self.macos.clone(),
-            "windows" => self.windows.clone(),
+            os if windows_like_os(os) => self.windows.clone(),
             _ => TargetTransform::default(),
         };
         if let Some(o) = self.overrides.iter().find(|o| o.target == target) {
@@ -400,6 +412,54 @@ mod caps_tests {
         assert!(bad.validate().is_err());
         let old: KeyboardMapping = serde_json::from_str(r#"{"preset":"custom","table":[]}"#).unwrap();
         assert_eq!(old.caps_tap_hold, None);
+    }
+}
+
+#[cfg(test)]
+mod linux_target_tests {
+    use super::*;
+    #[test]
+    fn linux_targets_use_windows_like_key_mapping() {
+        let target = DeviceId([9; 32]);
+        let mac = InputTransform::initial("macos");
+        let resolved = mac.resolve(target, "linux");
+        assert_eq!(resolved.keyboard.map(KeyCode::LEFT_GUI), KeyCode::LEFT_CTRL);
+        assert_eq!(resolved.keyboard.map(KeyCode::RIGHT_GUI), KeyCode::RIGHT_CTRL);
+        assert_eq!(resolved.keyboard.map(KeyCode::LEFT_CTRL), KeyCode::LEFT_GUI);
+        let custom = InputTransform {
+            windows: TargetTransform {
+                reverse_wheel: false,
+                keyboard: KeyboardMapping {
+                    preset: KeyPreset::MacFeel,
+                    table: vec![KeyMapping {
+                        from: KeyCode::LEFT_ALT,
+                        to: KeyCode::LEFT_SHIFT,
+                    }],
+                    caps_tap_hold: None,
+                    saved_custom: None,
+                },
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            custom.resolve(target, "linux").keyboard.map(KeyCode::LEFT_ALT),
+            KeyCode::LEFT_SHIFT
+        );
+        assert_eq!(
+            KeyboardMapping::preset(KeyPreset::MacFeel, "macos", "linux").map(KeyCode::LEFT_GUI),
+            KeyCode::LEFT_CTRL
+        );
+        let caps = KeyboardMapping::preset(KeyPreset::MacFeel, "macos", "linux");
+        assert_eq!(
+            caps.caps_tap_hold("macos", "linux", true),
+            Some(CapsTapHold {
+                tap: KeyCode::LEFT_SHIFT,
+                hold: KeyCode::CAPS_LOCK,
+            })
+        );
+        let linux = InputTransform::initial("linux");
+        assert_eq!(linux.resolve(target, "macos").keyboard.map(KeyCode::LEFT_CTRL), KeyCode::LEFT_GUI);
+        assert_eq!(linux.resolve(target, "linux").keyboard.map(KeyCode::LEFT_CTRL), KeyCode::LEFT_CTRL);
     }
 }
 

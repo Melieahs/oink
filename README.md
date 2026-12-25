@@ -61,6 +61,7 @@ GNOME does not implement `ext-data-control-v1`, so Oink uses GNOME's XDG portals
 3. On first launch, allow GNOME's **Remote Desktop** and **Input Capture** portal permission prompts (the clipboard portal is attached to the Remote Desktop session). Oink stores the restore tokens in `~/.local/share/oink/linux-remote-desktop.token` and `~/.local/share/oink/linux-input-capture.token`, so later launches restore access without prompting again. Delete those files and restart Oink to force a fresh approval prompt.
 4. Clipboard sync on GNOME goes through `org.freedesktop.portal.Clipboard` and works while Oink's backend is running and the portal session is authorized. If copying in an app does not reach the peer, confirm both token files exist, `xdg-desktop-portal-gnome` is installed, and the portal permission has not been revoked.
 5. Keyboard repeat delay/rate and touchpad/mouse natural scrolling are read from `org.gnome.desktop.peripherals.{keyboard,touchpad,mouse}` via `gsettings` and refreshed every few seconds.
+6. When a Mac controls this Linux device, the Mac's **Windows / Linux key mapping** setting applies (Linux uses the Windows-style Ctrl layout). The default **Mac feel** maps Command to Ctrl and Control to Super.
 
 Useful checks while the service is running:
 
