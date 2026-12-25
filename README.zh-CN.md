@@ -16,17 +16,18 @@ Oink 是 Oink Is Not only a KVM 的缩写，是一款在多台 Windows、Mac 以
 
 ## Linux 移植说明（`linux-port` 分支）
 
-已在 **CachyOS / Arch Linux（KDE Plasma Wayland + PipeWire）** 上编译并实测运行：
+已在 **CachyOS / Arch Linux（KDE Plasma Wayland + PipeWire、GNOME 51 Wayland + PipeWire）** 上编译并实测运行：
 - **Linux 已支持功能：**
   - Wayland 显示器拓扑枚举（`wl_output` + `xdg-output`）
   - Wayland 键鼠捕获与注入（`xdg-desktop-portal` `InputCapture` / `RemoteDesktop` + `libei`，含游戏模式相对位移）
-  - Wayland 剪贴板同步（`ext-data-control-v1`，文本 / RTF / HTML / 图片）
+  - Wayland 剪贴板同步（KDE Plasma 使用 `ext-data-control-v1`；GNOME 使用 `org.freedesktop.portal.Clipboard`；文本 / RTF / HTML / 图片）
+  - GNOME 键盘重复延迟/速率与触摸板/鼠标自然滚动设置读取（GSettings）
   - PipeWire 系统音频采集、实时低延迟播放、输出设备音量/静音控制及异常退出恢复
   - PipeWire 麦克风分享与虚拟麦克风环回设备（`Oink Microphone`）
   - Tauri 桌面 GUI、系统托盘（`libayatana-appindicator`）、深浅主题跟随与 XDG 开机自启
   - UDP DSCP EF 服务质量标记与实时音频线程调度
 - **当前限制：**
-  - 仅支持具备 `xdg-desktop-portal`（`InputCapture` / `RemoteDesktop`）和 `ext-data-control-v1` 协议的 Wayland 合成器（如 KDE Plasma 6）；暂不支持 X11。
+  - 仅支持具备 `xdg-desktop-portal`（`InputCapture` / `RemoteDesktop`）的 Wayland 合成器；剪贴板还需 `ext-data-control-v1`（KDE Plasma）或 Clipboard portal（GNOME）；暂不支持 X11。
   - 跨屏定位浮层（`oink-locator`）与 Linux 跨屏文件拖拽落地（`paste_file`）目前仍为占位实现（stub）。
   - Windows 与 macOS 代码已通过 `#[cfg(...)]` 保留，但本分支未在 Win/Mac 本机重新跑过构建验证。
   - 已与上游 Windows `v0.3.6` 实测组网互通（注：Windows 端若用 `VB-Audio Virtual Cable` 接收 Linux `Opus5ms` 麦克风，请确保 `CABLE Input` 播放与 `CABLE Output` 录制两端的默认采样率均为 `48000 Hz`）。
@@ -34,16 +35,40 @@ Oink 是 Oink Is Not only a KVM 的缩写，是一款在多台 Windows、Mac 以
 ### Linux 从源码编译与运行
 
 1. 准备系统依赖（以 Arch / CachyOS 为例）：
-   - Rust 工具链（`Cargo.toml` 指定 `1.99.0`）与 Node.js / npm
+   - Rust 工具链（`Cargo.toml` 指定 `1.99.0`）与 Node.js 24.14.1（见 `.node-version`）/ npm
    - C 编译工具链（`gcc`/`clang`）、`pkg-config`、`cmake`
-   - `pipewire`、`libopus`、`openssl`、`webkit2gtk-4.1`、`gtk3`、`libayatana-appindicator`、`xdg-desktop-portal`
+   - `pipewire`、`libopus`、`openssl`、`webkit2gtk-4.1`、`gtk3`、`libayatana-appindicator`、`xdg-desktop-portal`，以及桌面 portal 后端（KDE Plasma 用 `xdg-desktop-portal-kde`，GNOME 用 `xdg-desktop-portal-gnome`）
 2. 构建前端静态资源与 Release 二进制：
    ```bash
-   npm install
+   npm ci
    npm run -w apps/oink build
    cargo build --release -p oink-agent -p oink-ui --features custom-protocol
    ```
 3. 运行 `./target/release/oink`（程序会自动在后台拉起 `oink --service` 并显示主界面与系统托盘）。
+
+### 在 GNOME（Wayland）上使用
+
+GNOME 未实现 `ext-data-control-v1`，Oink 会改用 GNOME 的 XDG portal 完成输入与剪贴板访问。
+
+1. 请登录 GNOME Wayland 会话（`echo $XDG_SESSION_TYPE` 应输出 `wayland`；暂不支持 X11），并确认已安装 GNOME portal 后端：
+   - Arch / CachyOS：`sudo pacman -S xdg-desktop-portal xdg-desktop-portal-gnome`
+   - 可选：安装 AppIndicator 扩展以显示系统托盘图标（`gnome-shell-extension-appindicator`，扩展 ID `appindicatorsupport@rgcjonas.gmail.com`）。未安装时主窗口仍可正常使用，仅缺少托盘图标。
+2. 启动 Oink：
+   ```bash
+   ./target/release/oink
+   ```
+   界面会自动在后台拉起服务。如需前台运行后端并查看日志，先在 GNOME Wayland 终端中执行 `./target/release/oink-agent run`。
+3. 首次启动时请允许 GNOME 的 **Remote Desktop** 与 **Input Capture** portal 授权请求（剪贴板 portal 复用 Remote Desktop 会话）。Oink 会把恢复令牌保存在 `~/.local/share/oink/linux-remote-desktop.token` 与 `~/.local/share/oink/linux-input-capture.token`，后续启动会自动恢复授权、不再重复询问。删除这两个文件并重启 Oink 可强制重新授权。
+4. GNOME 下的剪贴板同步通过 `org.freedesktop.portal.Clipboard` 完成，在后端运行且 portal 会话已授权时可用。如果应用内复制无法同步到对端，请确认两个 token 文件存在、已安装 `xdg-desktop-portal-gnome`，并检查 portal 授权是否被撤销。
+5. 键盘重复延迟/速率、触摸板/鼠标自然滚动会通过 `gsettings` 读取 `org.gnome.desktop.peripherals.{keyboard,touchpad,mouse}`，并每隔几秒刷新。
+
+服务运行时可用于检查：
+
+```bash
+./target/release/oink-agent displays   # GNOME 显示器枚举
+./target/release/oink-agent status     # 服务与共享状态
+./target/release/oink-agent clipboard  # 最近的剪贴板同步记录
+```
 
 ## 安装（原版 Win/Mac）
 

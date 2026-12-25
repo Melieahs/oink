@@ -16,17 +16,18 @@ Oink, short for "Oink Is Not only a KVM", is modern software that builds a peer-
 
 ## Linux Fork Status (`linux-port`)
 
-Tested on **CachyOS / Arch Linux (KDE Plasma Wayland + PipeWire)**:
+Tested on **CachyOS / Arch Linux (KDE Plasma Wayland + PipeWire, GNOME 51 Wayland + PipeWire)**:
 - **Supported on Linux:**
   - Wayland display enumeration (`wl_output` + `xdg-output`)
   - Wayland keyboard/mouse capture & injection (`xdg-desktop-portal` InputCapture / RemoteDesktop + `libei`)
-  - Wayland clipboard synchronization (`ext-data-control-v1`, text/RTF/HTML/images)
+  - Wayland clipboard synchronization (`ext-data-control-v1` on KDE Plasma; `org.freedesktop.portal.Clipboard` on GNOME; text/RTF/HTML/images)
+  - GNOME keyboard repeat and touchpad/mouse natural-scroll preferences via GSettings
   - PipeWire system audio capture, real-time playback, endpoint volume/mute control, and mute recovery
   - PipeWire microphone capture and virtual microphone loopback (`Oink Microphone`)
   - Tauri desktop GUI, system tray (`libayatana-appindicator`), system theme tracking, and XDG autostart
   - UDP DSCP EF QoS and real-time audio thread scheduling
 - **Current Limitations:**
-  - Requires a Wayland compositor supporting `xdg-desktop-portal` (`InputCapture` / `RemoteDesktop`) + `ext-data-control-v1` (e.g. KDE Plasma 6); X11 is not supported.
+  - Requires a Wayland compositor with `xdg-desktop-portal` (`InputCapture` / `RemoteDesktop`) support; clipboard sharing additionally needs `ext-data-control-v1` (KDE Plasma) or the Clipboard portal (GNOME). X11 is not supported.
   - Cross-screen cursor locator overlay (`oink-locator`) and Linux drag-and-drop file paste (`paste_file`) remain platform stubs.
   - Original Windows/macOS paths are preserved behind `#[cfg(...)]` gates, but have not been natively rebuilt on Windows/macOS from this fork branch.
   - Peer compatibility tested directly against upstream Windows `v0.3.6` (note: Windows `VB-Audio Virtual Cable` playback when receiving Linux `Opus5ms` microphone audio may require matching `48000 Hz` formats on both `CABLE Input` and `CABLE Output`).
@@ -34,16 +35,40 @@ Tested on **CachyOS / Arch Linux (KDE Plasma Wayland + PipeWire)**:
 ### Building on Linux
 
 1. Install system dependencies (Arch / CachyOS example):
-   - Rust toolchain (`1.99.0` per `Cargo.toml`) & Node.js / npm
+   - Rust toolchain (`1.99.0` per `Cargo.toml`) & Node.js 24.14.1 (see `.node-version`) / npm
    - C toolchain (`gcc`/`clang`), `pkg-config`, `cmake`
-   - `pipewire`, `libopus`, `openssl`, `webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator`, `xdg-desktop-portal`
+   - `pipewire`, `libopus`, `openssl`, `webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator`, `xdg-desktop-portal`, plus the desktop portal backend (`xdg-desktop-portal-kde` for KDE Plasma or `xdg-desktop-portal-gnome` for GNOME)
 2. Build frontend assets and Rust release binaries:
    ```bash
-   npm install
+   npm ci
    npm run -w apps/oink build
    cargo build --release -p oink-agent -p oink-ui --features custom-protocol
    ```
 3. Run `./target/release/oink` (it automatically launches `oink --service` in the background and shows the tray/UI).
+
+### Using Oink on GNOME (Wayland)
+
+GNOME does not implement `ext-data-control-v1`, so Oink uses GNOME's XDG portals for input and clipboard access.
+
+1. Log into a GNOME Wayland session (`echo $XDG_SESSION_TYPE` must print `wayland`; X11 is not supported) and make sure the GNOME portal backend is installed:
+   - Arch / CachyOS: `sudo pacman -S xdg-desktop-portal xdg-desktop-portal-gnome`
+   - Optional: install the AppIndicator extension for the tray icon (`gnome-shell-extension-appindicator`, extension ID `appindicatorsupport@rgcjonas.gmail.com`). Without it, the main window still works; only the tray icon is unavailable.
+2. Start Oink:
+   ```bash
+   ./target/release/oink
+   ```
+   The UI launches the background service automatically. To run the backend in the foreground with logs, start `./target/release/oink-agent run` in a GNOME Wayland terminal first.
+3. On first launch, allow GNOME's **Remote Desktop** and **Input Capture** portal permission prompts (the clipboard portal is attached to the Remote Desktop session). Oink stores the restore tokens in `~/.local/share/oink/linux-remote-desktop.token` and `~/.local/share/oink/linux-input-capture.token`, so later launches restore access without prompting again. Delete those files and restart Oink to force a fresh approval prompt.
+4. Clipboard sync on GNOME goes through `org.freedesktop.portal.Clipboard` and works while Oink's backend is running and the portal session is authorized. If copying in an app does not reach the peer, confirm both token files exist, `xdg-desktop-portal-gnome` is installed, and the portal permission has not been revoked.
+5. Keyboard repeat delay/rate and touchpad/mouse natural scrolling are read from `org.gnome.desktop.peripherals.{keyboard,touchpad,mouse}` via `gsettings` and refreshed every few seconds.
+
+Useful checks while the service is running:
+
+```bash
+./target/release/oink-agent displays   # detected GNOME monitors
+./target/release/oink-agent status     # service and sharing state
+./target/release/oink-agent clipboard  # recent clipboard sync activity
+```
 
 ## Install (Upstream Win/Mac)
 
