@@ -6,6 +6,7 @@ mod capture;
 mod feel;
 mod inject;
 pub(crate) mod keymap;
+mod portal_clipboard;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

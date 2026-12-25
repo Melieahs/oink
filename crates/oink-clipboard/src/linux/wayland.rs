@@ -37,6 +37,30 @@ pub(super) struct SharedState {
     pub boot_seed: [u8; 16],
 }
 
+/// Fire local change handlers on a dedicated thread so transports never block on them.
+pub(super) fn spawn_notifier(
+    shared: Arc<SharedState>,
+    notify_rx: mpsc::Receiver<()>,
+) -> Result<(), ClipboardError> {
+    std::thread::Builder::new()
+        .name("oink-clipboard-notify".into())
+        .spawn(move || {
+            while notify_rx.recv().is_ok() {
+                while notify_rx.try_recv().is_ok() {}
+                let handlers = shared
+                    .handlers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                for handler in handlers {
+                    handler();
+                }
+            }
+        })
+        .map_err(|e| ClipboardError::Platform(format!("spawn notify thread: {e}")))?;
+    Ok(())
+}
+
 enum Command {
     ReceiveMime {
         expected_count: u64,
@@ -138,23 +162,7 @@ impl WaylandClient {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
-        let notify_shared = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("oink-clipboard-notify".into())
-            .spawn(move || {
-                while notify_rx.recv().is_ok() {
-                    while notify_rx.try_recv().is_ok() {}
-                    let handlers = notify_shared
-                        .handlers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    for handler in handlers {
-                        handler();
-                    }
-                }
-            })
-            .map_err(|e| ClipboardError::Platform(format!("spawn notify thread: {e}")))?;
+        spawn_notifier(Arc::clone(&shared), notify_rx)?;
 
         let join = std::thread::Builder::new()
             .name("oink-clipboard-wayland".into())
@@ -235,6 +243,28 @@ impl WaylandClient {
         reply_rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| ClipboardError::Platform("clipboard publish timed out".into()))?
+    }
+}
+
+impl super::transport::Transport for WaylandClient {
+    fn shared(&self) -> &Arc<SharedState> {
+        &self.shared
+    }
+
+    fn change_count(&self) -> u64 {
+        WaylandClient::change_count(self)
+    }
+
+    fn current_meta(&self) -> (u64, Vec<String>) {
+        WaylandClient::current_meta(self)
+    }
+
+    fn read_mime(&self, expected_count: u64, mime: &str, max_bytes: usize) -> io::Result<Arc<Vec<u8>>> {
+        WaylandClient::read_mime(self, expected_count, mime, max_bytes)
+    }
+
+    fn publish(&self, payload: WaylandPayload, guard: ReaderGuard) -> Result<u64, ClipboardError> {
+        WaylandClient::publish(self, payload, guard)
     }
 }
 
@@ -591,7 +621,7 @@ impl Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, u64> for LoopS
     }
 }
 
-fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+pub(super) fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds: [RawFd; 2] = [-1, -1];
     // SAFETY: fds points to a 2-element stack array.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -601,7 +631,7 @@ fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+pub(super) fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: fd is borrowed and open; F_GETFL/F_SETFL have valid args.
     unsafe {
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
@@ -615,13 +645,13 @@ fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
-fn wake(fd: &OwnedFd) {
+pub(super) fn wake(fd: &OwnedFd) {
     let byte = [1u8; 1];
     // SAFETY: fd is a valid pipe write end.
     let _ = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
 }
 
-fn drain_pipe(fd: BorrowedFd<'_>) {
+pub(super) fn drain_pipe(fd: BorrowedFd<'_>) {
     let mut buf = [0u8; 64];
     loop {
         // SAFETY: fd is a valid non-blocking pipe read end.

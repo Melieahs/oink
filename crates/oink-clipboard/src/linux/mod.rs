@@ -1,8 +1,11 @@
-//! Linux (Wayland) clipboard backend via `ext_data_control_manager_v1`.
+//! Linux (Wayland) clipboard backend via `ext_data_control_manager_v1`, with an XDG
+//! Clipboard portal fallback for compositors (GNOME/Mutter) that lack it.
 
 mod files;
 mod formats;
+mod portal;
 pub(crate) mod received;
+mod transport;
 mod wayland;
 
 use std::io::{self, Cursor};
@@ -18,6 +21,8 @@ use self::formats::{
     LinuxTranslator, MIME_GNOME_COPIED_FILES, MIME_KDE_PASSWORD_HINT, MIME_URI_LIST, build_inventory, decode_utf_text,
     is_kde_secret, mime_from_format, parse_gnome_copied_files, parse_uri_list, text_matches_copied_paths,
 };
+use self::portal::PortalClient;
+use self::transport::Transport;
 use self::wayland::WaylandClient;
 use crate::content::namespace::Namespace;
 use crate::content::{self, Provider, ReaderGuard, Translator};
@@ -25,15 +30,26 @@ use crate::model::{Inventory, REPRESENTATION_BYTES, RepresentationId, StandardFo
 use crate::{CapturedClipboard, ChangeHandler, ClipboardBackend, ClipboardError, NativeSpec};
 
 pub(crate) fn backend() -> Result<Box<dyn ClipboardBackend>, ClipboardError> {
-    let client = WaylandClient::start()?;
-    Ok(Box::new(LinuxClipboard {
-        client: Arc::new(client),
-    }))
+    let transport: Arc<dyn Transport> = match WaylandClient::start() {
+        Ok(client) => Arc::new(client),
+        Err(ClipboardError::Unsupported) if portal_clipboard_preferred() => Arc::new(PortalClient::start()?),
+        Err(err) => return Err(err),
+    };
+    Ok(Box::new(LinuxClipboard { transport }))
+}
+
+fn portal_clipboard_preferred() -> bool {
+    let gnome_desktop = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("gnome") || name.eq_ignore_ascii_case("ubuntu"))
+    });
+    gnome_desktop || oink_foundation::portal_clipboard::portal_clipboard().is_some()
 }
 
 #[derive(Debug)]
 struct LinuxClipboard {
-    client: Arc<WaylandClient>,
+    transport: Arc<dyn Transport>,
 }
 
 impl ClipboardBackend for LinuxClipboard {
@@ -42,14 +58,14 @@ impl ClipboardBackend for LinuxClipboard {
     }
 
     fn change_count(&self) -> u64 {
-        self.client.change_count()
+        self.transport.change_count()
     }
 
     fn clipboard_key(&self) -> io::Result<[u8; 32]> {
-        let (count, mut mimes) = self.client.current_meta();
+        let (count, mut mimes) = self.transport.current_meta();
         mimes.sort();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&self.client.shared.boot_seed);
+        hasher.update(&self.transport.shared().boot_seed);
         hasher.update(&count.to_le_bytes());
         for mime in &mimes {
             hasher.update(&(mime.len() as u32).to_le_bytes());
@@ -81,7 +97,7 @@ impl ClipboardBackend for LinuxClipboard {
     }
 
     fn capture(&self, _data: &Path) -> Result<CapturedClipboard, ClipboardError> {
-        let (count, mimes) = self.client.current_meta();
+        let (count, mimes) = self.transport.current_meta();
         let offer_id = OfferId {
             clip: ClipId {
                 origin: DeviceId([0; 32]),
@@ -91,7 +107,7 @@ impl ClipboardBackend for LinuxClipboard {
         };
         let mut inventory = build_inventory(offer_id, &mimes);
         let sensitivity = match mimes.iter().find(|m| m.eq_ignore_ascii_case(MIME_KDE_PASSWORD_HINT)) {
-            Some(hint_mime) => match self.client.read_mime(count, hint_mime, 256) {
+            Some(hint_mime) => match self.transport.read_mime(count, hint_mime, 256) {
                 Ok(bytes) if is_kde_secret(&bytes) => Sensitivity::Concealed,
                 Ok(_) => Sensitivity::Normal,
                 Err(err) if content::reason(&err) == Unavailable::Superseded => return Err(ClipboardError::Busy),
@@ -102,7 +118,7 @@ impl ClipboardBackend for LinuxClipboard {
 
         let mut copied_paths = Vec::new();
         if let Some(uri_mime) = mimes.iter().find(|m| m.eq_ignore_ascii_case(MIME_URI_LIST)) {
-            match self.client.read_mime(count, uri_mime, REPRESENTATION_BYTES as usize) {
+            match self.transport.read_mime(count, uri_mime, REPRESENTATION_BYTES as usize) {
                 Ok(bytes) => copied_paths = parse_uri_list(&bytes),
                 Err(err) if content::reason(&err) == Unavailable::Superseded => return Err(ClipboardError::Busy),
                 Err(_) => {}
@@ -111,7 +127,7 @@ impl ClipboardBackend for LinuxClipboard {
         if copied_paths.is_empty()
             && let Some(gnome_mime) = mimes.iter().find(|m| m.eq_ignore_ascii_case(MIME_GNOME_COPIED_FILES))
         {
-            match self.client.read_mime(count, gnome_mime, REPRESENTATION_BYTES as usize) {
+            match self.transport.read_mime(count, gnome_mime, REPRESENTATION_BYTES as usize) {
                 Ok(bytes) => copied_paths = parse_gnome_copied_files(&bytes),
                 Err(err) if content::reason(&err) == Unavailable::Superseded => return Err(ClipboardError::Busy),
                 Err(_) => {}
@@ -146,7 +162,7 @@ impl ClipboardBackend for LinuxClipboard {
                 .and_then(|rep| mime_from_format(&rep.format))
                 .map(str::to_owned);
             if let Some(mime) = text_mime {
-                match self.client.read_mime(count, &mime, REPRESENTATION_BYTES as usize) {
+                match self.transport.read_mime(count, &mime, REPRESENTATION_BYTES as usize) {
                     Ok(bytes) => {
                         if let Ok(text) = decode_utf_text(&bytes) {
                             strip_matching_file_text(&mut inventory, &text, &copied_paths);
@@ -158,12 +174,12 @@ impl ClipboardBackend for LinuxClipboard {
             }
         }
 
-        if self.client.change_count() != count {
+        if self.transport.change_count() != count {
             return Err(ClipboardError::Busy);
         }
 
         let provider: Arc<dyn Provider> = Arc::new(LinuxProvider {
-            client: Arc::clone(&self.client),
+            transport: Arc::clone(&self.transport),
             count,
             inventory: inventory.clone(),
             files,
@@ -199,17 +215,17 @@ impl ClipboardBackend for LinuxClipboard {
         let lazy_files = files::create_lazy_file_payload(&spec)?;
         let payload = formats::prepare_native_payload_with_files(&spec, target, &current, lazy_files)?;
         current().map_err(|_| ClipboardError::Busy)?;
-        self.client.publish(payload, guard)
+        self.transport.publish(payload, guard)
     }
 
     fn write(&self, items: &[ClipData], sensitivity: Sensitivity) -> Result<u64, ClipboardError> {
         let payload = formats::prepare_plain_payload(items, sensitivity)?;
-        self.client.publish(payload, Arc::new(|| Ok(())))
+        self.transport.publish(payload, Arc::new(|| Ok(())))
     }
 
     fn watch(&self, on_change: ChangeHandler) -> Result<(), ClipboardError> {
-        self.client
-            .shared
+        self.transport
+            .shared()
             .handlers
             .lock()
             .map_err(|_| ClipboardError::Platform("clipboard handler lock poisoned".into()))?
@@ -218,7 +234,10 @@ impl ClipboardBackend for LinuxClipboard {
     }
 
     fn set_watch_paused(&self, paused: bool) -> Result<(), ClipboardError> {
-        self.client.shared.watch_paused.store(paused, Ordering::Release);
+        self.transport
+            .shared()
+            .watch_paused
+            .store(paused, Ordering::Release);
         Ok(())
     }
 }
@@ -237,7 +256,7 @@ fn strip_matching_file_text(inventory: &mut Inventory, text: &str, copied_paths:
 }
 
 struct LinuxProvider {
-    client: Arc<WaylandClient>,
+    transport: Arc<dyn Transport>,
     count: u64,
     inventory: Inventory,
     files: Option<Arc<dyn Namespace>>,
@@ -245,7 +264,7 @@ struct LinuxProvider {
 
 impl LinuxProvider {
     fn check_current(&self) -> io::Result<()> {
-        if self.client.change_count() == self.count {
+        if self.transport.change_count() == self.count {
             Ok(())
         } else {
             Err(content::unavailable(Unavailable::Superseded))
@@ -262,17 +281,17 @@ impl Provider for LinuxProvider {
         self.check_current()?;
         let rep = content::find(&self.inventory, id).ok_or_else(|| content::unavailable(Unavailable::NoSuchItem))?;
         let mime = mime_from_format(&rep.format).ok_or_else(|| content::unavailable(Unavailable::Unsupported))?;
-        let bytes = self.client.read_mime(self.count, mime, REPRESENTATION_BYTES as usize)?;
+        let bytes = self.transport.read_mime(self.count, mime, REPRESENTATION_BYTES as usize)?;
         let guard = self.reader_guard(id)?;
         let cursor = Box::new(Cursor::new(SharedBytes(bytes)));
         content::guarded(cursor, guard)
     }
 
     fn reader_guard(&self, _id: RepresentationId) -> io::Result<ReaderGuard> {
-        let client = Arc::clone(&self.client);
+        let transport = Arc::clone(&self.transport);
         let count = self.count;
         Ok(Arc::new(move || {
-            if client.change_count() == count {
+            if transport.change_count() == count {
                 Ok(())
             } else {
                 Err(content::unavailable(Unavailable::Superseded))

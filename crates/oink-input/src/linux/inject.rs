@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use ashpd::desktop::clipboard::{Clipboard, RequestClipboardOptions};
 use ashpd::desktop::remote_desktop::{
     ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
 };
@@ -13,6 +14,7 @@ use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use futures_util::StreamExt;
 use oink_foundation::Point;
 use oink_foundation::input::{InjectEvent, KeyCode, ScrollInjection, ScrollPhase, ScrollUnit};
+use oink_foundation::portal_clipboard::PortalClipboardBridge;
 use reis::{
     ei,
     event::{DeviceCapability, EiEvent, Region},
@@ -20,8 +22,8 @@ use reis::{
 use tokio::sync::mpsc as tokio_mpsc;
 
 use super::{
-    PORTAL_CALL_TIMEOUT, ReconnectBackoff, SharedState, portal_call, portal_session_connection,
-    portal_start_timeout,
+    PORTAL_CALL_TIMEOUT, ReconnectBackoff, SharedState, portal_call, portal_clipboard,
+    portal_session_connection, portal_start_timeout,
 };
 use super::keymap;
 use crate::InputError;
@@ -161,19 +163,31 @@ fn save_token(token: &str) {
 
 struct SenderSession {
     _proxy: RemoteDesktop,
-    session: ashpd::desktop::Session<RemoteDesktop>,
+    session: Arc<ashpd::desktop::Session<RemoteDesktop>>,
     connection: reis::event::Connection,
     ei_events: reis::tokio::EiConvertEventStream,
+    clipboard: Option<Arc<portal_clipboard::PortalClipboardSession>>,
+    bridge: Option<Arc<dyn PortalClipboardBridge>>,
 }
 
-async fn close_inject_session(sess: ashpd::desktop::Session<RemoteDesktop>) {
+async fn close_inject_session(sess: &ashpd::desktop::Session<RemoteDesktop>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), sess.close()).await;
+}
+
+async fn close_sender_session(s: SenderSession) {
+    if let Some(clip) = s.clipboard.as_ref() {
+        clip.shutdown().await;
+    }
+    if let Some(bridge) = s.bridge.as_ref() {
+        oink_foundation::portal_clipboard::uninstall_portal_clipboard(bridge);
+    }
+    close_inject_session(&s.session).await;
 }
 
 async fn setup_remote_desktop(
     proxy: &RemoteDesktop,
     session: &ashpd::desktop::Session<RemoteDesktop>,
-) -> Result<(reis::event::Connection, reis::tokio::EiConvertEventStream), String> {
+) -> Result<(reis::event::Connection, reis::tokio::EiConvertEventStream, bool), String> {
     let token = read_token();
     let has_token = token.is_some();
     let select = SelectDevicesOptions::default()
@@ -197,6 +211,7 @@ async fn setup_remote_desktop(
     if let Some(tok) = selected.restore_token() {
         save_token(tok);
     }
+    let clipboard_enabled = selected.is_clipboard_enabled();
     let fd = portal_call(
         PORTAL_CALL_TIMEOUT,
         "RemoteDesktop::connect_to_eis",
@@ -205,12 +220,13 @@ async fn setup_remote_desktop(
     .await?;
     let stream = UnixStream::from(fd);
     let context = ei::Context::new(stream).map_err(|e| format!("ei::Context::new failed: {e}"))?;
-    portal_call(
+    let (connection, ei_events) = portal_call(
         PORTAL_CALL_TIMEOUT,
         "RemoteDesktop EIS handshake",
         context.handshake_tokio("oink-inject", ei::handshake::ContextType::Sender),
     )
-    .await
+    .await?;
+    Ok((connection, ei_events, clipboard_enabled))
 }
 
 async fn connect_remote_desktop() -> Result<SenderSession, String> {
@@ -218,24 +234,82 @@ async fn connect_remote_desktop() -> Result<SenderSession, String> {
     let proxy = portal_call(
         PORTAL_CALL_TIMEOUT,
         "RemoteDesktop portal proxy",
-        RemoteDesktop::with_connection(conn),
+        RemoteDesktop::with_connection(conn.clone()),
     )
     .await?;
-    let session = portal_call(
+    let session = Arc::new(
+        portal_call(
+            PORTAL_CALL_TIMEOUT,
+            "RemoteDesktop::create_session",
+            proxy.create_session(CreateSessionOptions::default()),
+        )
+        .await?,
+    );
+
+    // `org.freedesktop.portal.Clipboard` (GNOME's only clipboard route): request it on
+    // this session before `Start`. Best effort; desktops without it keep ext-data-control.
+    let mut clipboard_proxy = None;
+    match portal_call(
         PORTAL_CALL_TIMEOUT,
-        "RemoteDesktop::create_session",
-        proxy.create_session(CreateSessionOptions::default()),
+        "Clipboard portal proxy",
+        Clipboard::with_connection(conn),
     )
-    .await?;
-    match setup_remote_desktop(&proxy, &session).await {
-        Ok((connection, ei_events)) => Ok(SenderSession {
-            _proxy: proxy,
-            session,
-            connection,
-            ei_events,
-        }),
+    .await
+    {
+        Ok(clipboard) => match portal_call(
+            PORTAL_CALL_TIMEOUT,
+            "Clipboard::request_clipboard",
+            clipboard.request(&session, RequestClipboardOptions::default()),
+        )
+        .await
+        {
+            Ok(()) => clipboard_proxy = Some(clipboard),
+            Err(err) => {
+                tracing::info!(reason = %err, "Clipboard portal not available on this session");
+            }
+        },
         Err(err) => {
-            close_inject_session(session).await;
+            tracing::info!(reason = %err, "Clipboard portal unavailable");
+        }
+    }
+
+    // Spawn the clipboard worker before `Start` so its signal subscriptions are in
+    // place when the backend emits the initial `SelectionOwnerChanged`.
+    let clipboard_session = match clipboard_proxy {
+        Some(cp) => {
+            let (clip, ready) = portal_clipboard::spawn(cp, Arc::clone(&session));
+            let _ = tokio::time::timeout(Duration::from_secs(2), ready).await;
+            Some(Arc::new(clip))
+        }
+        None => None,
+    };
+
+    match setup_remote_desktop(&proxy, &session).await {
+        Ok((connection, ei_events, clipboard_enabled)) => {
+            let clipboard = if clipboard_enabled {
+                clipboard_session
+            } else {
+                if let Some(clip) = clipboard_session {
+                    clip.shutdown().await;
+                    tracing::info!("RemoteDesktop session started without clipboard access");
+                }
+                None
+            };
+            let bridge = clipboard.as_ref().map(|clip| clip.install());
+            Ok(SenderSession {
+                _proxy: proxy,
+                session,
+                connection,
+                ei_events,
+                clipboard,
+                bridge,
+            })
+        }
+        Err(err) => {
+            if let Some(clip) = clipboard_session {
+                clip.shutdown().await;
+            }
+            close_inject_session(&session).await;
             Err(err)
         }
     }
@@ -620,7 +694,7 @@ async fn run_inject_worker(
                     Ok(s) => {
                         if let Some(old) = sender.take() {
                             state.release_all(&old.connection);
-                            close_inject_session(old.session).await;
+                            close_sender_session(old).await;
                         }
                         state = EiSenderState::new(shared.cursor());
                         backoff.mark_connected();
@@ -694,7 +768,7 @@ async fn run_inject_worker(
                 let Some(Ok(ev)) = maybe_ei else {
                     if let Some(dead) = sender.take() {
                         tracing::warn!("RemoteDesktop EIS stream closed; scheduling reconnect");
-                        close_inject_session(dead.session).await;
+                        close_sender_session(dead).await;
                         state = EiSenderState::new(shared.cursor());
                         pending_events.clear();
                         avail.store(AVAIL_DENIED, Ordering::Release);
@@ -717,6 +791,6 @@ async fn run_inject_worker(
 
     if let Some(s) = sender.take() {
         state.release_all(&s.connection);
-        close_inject_session(s.session).await;
+        close_sender_session(s).await;
     }
 }

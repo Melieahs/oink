@@ -19,6 +19,7 @@ pub mod input_transform;
 pub mod logging;
 pub mod panel_policy;
 pub mod paths;
+pub mod portal_clipboard;
 pub mod process;
 pub mod realtime;
 pub mod session;
