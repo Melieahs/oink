@@ -8,7 +8,7 @@
 # Oink — 非官方 Linux (Wayland / PipeWire) 移植分支
 
 > [!IMPORTANT]
-> **修改声明（GPL-3.0 第 7 条）：** 本仓库（`SimonBright751/oink` 的 `linux-port` 分支）是基于原项目 [**Oink**](https://github.com/oinkvm/oink)（`v0.3.6`）的**非官方修改与移植版本**。原有 Windows 与 macOS 代码均按条件编译完整保留，在此基础上新增了 Linux（Wayland + PipeWire）平台支持。本分支与原项目 Oink 官方无隶属或背书关系；原作者署名、[LICENSE](LICENSE) 与 [LICENSE-ADDITIONAL-TERMS.md](LICENSE-ADDITIONAL-TERMS.md) 保持不变。
+> **修改声明（GPL-3.0 第 7 条）：** 本仓库（`SimonBright751/oink` 的 `linux-port` 分支）是基于原项目 [**Oink**](https://github.com/oinkvm/oink)（`v0.3.7`）的**非官方修改与移植版本**。原有 Windows 与 macOS 代码均按条件编译完整保留，在此基础上新增了 Linux（Wayland + PipeWire）平台支持。本分支与原项目 Oink 官方无隶属或背书关系；原作者署名、[LICENSE](LICENSE) 与 [LICENSE-ADDITIONAL-TERMS.md](LICENSE-ADDITIONAL-TERMS.md) 保持不变。
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md) | [한국어](README.ko.md)
 

@@ -8,7 +8,7 @@
 # Oink — Unofficial Linux (Wayland / PipeWire) Fork
 
 > [!IMPORTANT]
-> **Modification Notice (GPL-3.0 Section 7):** This repository (`SimonBright751/oink`, `linux-port` branch) is an **unofficial modified fork** based on the original [**Oink**](https://github.com/oinkvm/oink) project (`v0.3.6`). Original macOS and Windows code is preserved, while Linux (Wayland + PipeWire) support has been added. This fork is neither affiliated with nor endorsed by the original Oink project. Original copyright, [LICENSE](LICENSE), and [LICENSE-ADDITIONAL-TERMS.md](LICENSE-ADDITIONAL-TERMS.md) remain in full effect.
+> **Modification Notice (GPL-3.0 Section 7):** This repository (`SimonBright751/oink`, `linux-port` branch) is an **unofficial modified fork** based on the original [**Oink**](https://github.com/oinkvm/oink) project (`v0.3.7`). Original macOS and Windows code is preserved, while Linux (Wayland + PipeWire) support has been added. This fork is neither affiliated with nor endorsed by the original Oink project. Original copyright, [LICENSE](LICENSE), and [LICENSE-ADDITIONAL-TERMS.md](LICENSE-ADDITIONAL-TERMS.md) remain in full effect.
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
