@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -936,9 +936,18 @@ impl Task {
                     Err(content::unavailable(Unavailable::Cancelled))
                 }
             });
+            // Before publication the clipboard count must still be `before`; once
+            // the backend publishes the native selection its returned count becomes
+            // the baseline for later readers (the portal transport keeps serving
+            // transfers from the published selection).
+            let published_count = Arc::new(AtomicU64::new(before));
+            let guard_count = Arc::clone(&published_count);
             let guard: content::ReaderGuard = Arc::new(move || {
                 check.publishing.store(true, Ordering::Release);
-                if check.valid.load(Ordering::Acquire) && policy().is_ok() && clipboard.change_count() == before {
+                if check.valid.load(Ordering::Acquire)
+                    && policy().is_ok()
+                    && clipboard.change_count() == guard_count.load(Ordering::Acquire)
+                {
                     Ok(())
                 } else {
                     Err(content::unavailable(Unavailable::Cancelled))
@@ -972,6 +981,9 @@ impl Task {
                 inventory = non_files.inventory.clone();
                 files = false;
                 result = backend.write_native_cancellable(non_files, guard, current);
+            }
+            if let Ok(count) = &result {
+                published_count.store(*count, Ordering::Release);
             }
             oink_clipboard::copy_diagnostics::event(
                 Some(inventory.id),
